@@ -1045,13 +1045,16 @@ struct SdpaDecodeOrder1Kernel {
         sycl::group_barrier(grp);
 
         if (slice == 0) {
+            // A slice starts at slice * kUnroll. Only omit slices that
+            // never saw a key, not those missing from the last block.
+            const int active = AlignedSeq ? Split : sycl::min(Split, 1 + (seq_len - 1) / kUnroll);
             float M_all = -INFINITY;
-            for (int s = 0; s < Split; ++s) {
+            for (int s = 0; s < active; ++s) {
                 M_all = sycl::fmax(M_all, parts[(s * kLanes + lane) * kPartStride]);
             }
             acc_vec acc_all(0.0f);
             float l_all = 0.0f;
-            for (int s = 0; s < Split; ++s) {
+            for (int s = 0; s < active; ++s) {
                 const float* p = &parts[(s * kLanes + lane) * kPartStride];
                 if (p[1] > 0.0f && p[0] > -INFINITY) {
                     const float w = sycl::exp(p[0] - M_all);

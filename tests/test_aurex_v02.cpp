@@ -52,7 +52,8 @@ void test_a1_sdpa_decode(Context& ctx) {
     };
     // One long-context graph per specialized dimension. Cross both boundaries,
     // then shrink from many full tiles plus a one-key tail to just one key.
-    const std::vector<int> long_lengths = {2047, 2048, 2049, 4095, 4096, 4097, 1};
+    const std::vector<int> long_lengths = {
+        1, 4, 5, 8, 9, 31, 32, 33, 127, 128, 129, 2047, 2048, 2049, 4095, 4096, 4097, 1};
     const Cfg cfgs[] = {
         // Switch one control graph between aligned and tail lengths (tiles of 128 or 32).
         {2, 16, 8, 512, 128, {512, 129, 128}},  // GQA 2:1
