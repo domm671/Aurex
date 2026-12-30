@@ -2742,6 +2742,8 @@ struct RopeF16QOnlyKernel {
 template <int HeadDim, int Split, int Unroll, bool AlignedSeq>
 struct SdpaDecodeF16Order1Kernel {
     static constexpr int kLanes = 32;
+    static constexpr int kSG = 8;
+    static_assert(Unroll <= kSG && kLanes % kSG == 0 && 4 * Unroll <= kLanes);
     static constexpr int kPerLane = HeadDim / kLanes;
     static constexpr int kWG = kLanes * Split; // 32 * 4 = 128 <= 128!
     static constexpr int kShareFloats = 2 * Unroll * kLanes * Split;
@@ -2758,7 +2760,7 @@ struct SdpaDecodeF16Order1Kernel {
     int kv_stride;
     float scale;
 
-    void operator()(sycl::nd_item<1> it) const {
+    [[sycl::reqd_sub_group_size(kSG)]] void operator()(sycl::nd_item<1> it) const {
         auto grp = it.get_group();
         auto shares_ptr =
             sycl::ext::oneapi::group_local_memory_for_overwrite<float[kShareFloats]>(grp);
@@ -2767,7 +2769,9 @@ struct SdpaDecodeF16Order1Kernel {
         float* shares = &((*shares_ptr)[0]);
         float* parts = &((*parts_ptr)[0]);
 
-        const int lid = static_cast<int>(it.get_local_linear_id());
+        auto sg = it.get_sub_group();
+        const int sg_lane = static_cast<int>(sg.get_local_linear_id());
+        const int lid = static_cast<int>(sg.get_group_linear_id()) * kSG + sg_lane;
         const int bh = static_cast<int>(it.get_group(0));
         const int slice = lid / kLanes;
         const int lane = lid % kLanes;
@@ -2793,88 +2797,89 @@ struct SdpaDecodeF16Order1Kernel {
         float m = -INFINITY;
         float l = 0.0f;
 
-        const int nblk = AlignedSeq
-                             ? (seq_len / (Split * Unroll))
-                             : ((seq_len + Split * Unroll - 1) / (Split * Unroll));
-
-        acc_vec kA[Unroll];
-        acc_vec vA[Unroll];
-
+        constexpr int keys_per_block = Split * Unroll;
+        const int full_blocks = seq_len / keys_per_block;
+        const int nblk = full_blocks + (!AlignedSeq && seq_len % keys_per_block != 0);
         for (int blk = 0; blk < nblk; ++blk) {
             const size_t base_key = static_cast<size_t>(slice + blk * Split) * Unroll;
-            if constexpr (AlignedSeq) {
-#pragma unroll
-                for (int u = 0; u < Unroll; ++u) {
-                    const size_t key = base_key + u;
-                    kA[u] = (*reinterpret_cast<const kv_vec*>(kp + key * HeadDim + d0))
-                                .template convert<float>();
-                }
-#pragma unroll
-                for (int u = 0; u < Unroll; ++u) {
-                    const size_t key = base_key + u;
-                    vA[u] = (*reinterpret_cast<const kv_vec*>(vp + key * HeadDim + d0))
-                                .template convert<float>();
-                }
-            } else {
-#pragma unroll
-                for (int u = 0; u < Unroll; ++u) {
-                    const size_t key = base_key + u;
-                    if (key < static_cast<size_t>(seq_len)) {
-                        kA[u] = (*reinterpret_cast<const kv_vec*>(kp + key * HeadDim + d0))
-                                    .template convert<float>();
-                        vA[u] = (*reinterpret_cast<const kv_vec*>(vp + key * HeadDim + d0))
-                                    .template convert<float>();
-                    } else {
-                        kA[u] = acc_vec(0.0f);
-                        vA[u] = acc_vec(0.0f);
-                    }
-                }
-            }
-
             float dots[Unroll];
+            kv_vec vA[Unroll];
+
+            // Keep only the local dots and compact FP16 V rows live across the barrier.
+            auto load_block = [&]<bool Tail>() {
 #pragma unroll
-            for (int u = 0; u < Unroll; ++u) {
-                if constexpr (kPerLane == 2) {
-                    dots[u] = kA[u][0] * qv[0] + kA[u][1] * qv[1];
-                } else if constexpr (kPerLane == 4) {
-                    dots[u] = sycl::dot(kA[u], qv);
-                } else {
-                    float s = 0.0f;
+                for (int u = 0; u < Unroll; ++u) {
+                    const size_t key = base_key + u;
+                    if (Tail && key >= static_cast<size_t>(seq_len)) {
+                        // The positive scale preserves -inf through the ordered
+                        // reduction, so producers need no second bounds check.
+                        dots[u] = -INFINITY;
+                        vA[u] = kv_vec(f16(0.0f));
+                        continue;
+                    }
+                    const acc_vec kv =
+                        (*reinterpret_cast<const kv_vec*>(kp + key * HeadDim + d0)).template convert<float>();
+                    if constexpr (kPerLane == 2) {
+                        dots[u] = kv[0] * qv[0] + kv[1] * qv[1];
+                    } else if constexpr (kPerLane == 4) {
+                        dots[u] = sycl::dot(kv, qv);
+                    } else {
+                        float s = 0.0f;
 #pragma unroll
-                    for (int j = 0; j < kPerLane; ++j) s += kA[u][j] * qv[j];
-                    dots[u] = s;
+                        for (int j = 0; j < kPerLane; ++j) s += kv[j] * qv[j];
+                        dots[u] = s;
+                    }
+                    vA[u] = *reinterpret_cast<const kv_vec*>(vp + key * HeadDim + d0);
                 }
+            };
+            // Only the final incomplete block needs per-key bounds checks.
+            // Keep the barrier and the online update common to both paths.
+            if (AlignedSeq || blk < full_blocks) {
+                load_block.template operator()<false>();
+            } else {
+                load_block.template operator()<true>();
             }
 
+            // XOR the float4 column with the key to avoid a 128-byte stride
+            // between lanes reading the same column of consecutive rows.
             const int sbase = (slice * 2 + (blk & 1)) * Unroll * kLanes;
 #pragma unroll
             for (int u = 0; u < Unroll; ++u) {
-                shares[sbase + u * kLanes + lane] = dots[u] * scale;
+                shares[sbase + u * kLanes + (lane ^ (4 * u))] = dots[u] * scale;
             }
             sycl::group_barrier(grp);
 
-#pragma unroll
-            for (int u = 0; u < Unroll; ++u) {
-                const float* row = &shares[sbase + u * kLanes];
+            // One producer per key in each subgroup. Read all 32
+            // partials in the original float4 order, including the final
+            // pairing. Every lane participates in every broadcast below.
+            float score = -INFINITY;
+            if (sg_lane < Unroll) {
+                const float* row = &shares[sbase + sg_lane * kLanes];
                 dot4 s4(0.0f);
 #pragma unroll
                 for (int j = 0; j < kLanes / 4; ++j) {
-                    s4 += (*reinterpret_cast<const dot4*>(row + 4 * j));
+                    s4 += *reinterpret_cast<const dot4*>(row + 4 * (j ^ sg_lane));
                 }
-                float dval = (s4.x() + s4.y()) + (s4.z() + s4.w());
+                score = (s4.x() + s4.y()) + (s4.z() + s4.w());
                 if constexpr (!AlignedSeq) {
-                    if (base_key + u >= static_cast<size_t>(seq_len)) {
-                        dval = -INFINITY;
-                    }
+                    // The guarded kernel gives NaN scores zero weight. Mask
+                    // once at the producer, before sharing with the subgroup.
+                    score = sycl::fmax(score, -INFINITY);
                 }
-                dots[u] = dval;
+            }
+#pragma unroll
+            for (int u = 0; u < Unroll; ++u) {
+                dots[u] = sycl::group_broadcast(sg, score, u);
             }
 
             float block_max = dots[0];
 #pragma unroll
             for (int u = 1; u < Unroll; ++u) block_max = sycl::fmax(block_max, dots[u]);
 
-            if constexpr (AlignedSeq) {
+            // After skipping empty blocks, m_new is above -inf on the
+            // guarded path. exp(-inf - m_new) is zero for masked scores
+            // and for the initial rescale, including when m_new is +inf.
+            if (AlignedSeq || block_max > -INFINITY) {
                 const float m_new = sycl::fmax(m, block_max);
                 const float alpha = sycl::exp(m - m_new);
                 l *= alpha;
@@ -2883,23 +2888,9 @@ struct SdpaDecodeF16Order1Kernel {
                 for (int u = 0; u < Unroll; ++u) {
                     const float p = sycl::exp(dots[u] - m_new);
                     l += p;
-                    acc += vA[u] * p;
+                    acc += vA[u].template convert<float>() * p;
                 }
                 m = m_new;
-            } else {
-                if (block_max > -INFINITY) {
-                    const float m_new = sycl::fmax(m, block_max);
-                    const float alpha = (m > -INFINITY) ? sycl::exp(m - m_new) : 0.0f;
-                    l *= alpha;
-                    acc *= alpha;
-#pragma unroll
-                    for (int u = 0; u < Unroll; ++u) {
-                        const float p = (dots[u] > -INFINITY) ? sycl::exp(dots[u] - m_new) : 0.0f;
-                        l += p;
-                        acc += vA[u] * p;
-                    }
-                    m = m_new;
-                }
             }
         }
 
