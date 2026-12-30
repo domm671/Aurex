@@ -1374,6 +1374,32 @@ struct SdpaPrefillFlashKernel {
     }
 };
 
+// The output dot uses a serial FP32 accumulation. The subgroup reduction
+// used by the maximum and denominator can produce a different rounded value.
+// Share each serial probability across columns without regrouping the V sum.
+template <int Columns, typename Probability>
+inline void accumulate_prefill_columns(const bf16* vp, bf16* op, int lane, int head_dim,
+                                       int kv_stride, int max_key, Probability probability) {
+    constexpr int kSG = 16;
+    for (int base = lane; base < head_dim; base += Columns * kSG) {
+        float acc[Columns] = {};
+        for (int t = 0; t <= max_key; ++t) {
+            const float p = probability(t);
+            const bf16* vt = vp + static_cast<size_t>(t) * kv_stride;
+#pragma unroll
+            for (int j = 0; j < Columns; ++j) {
+                const int d = base + j * kSG;
+                if (d < head_dim) acc[j] += p * static_cast<float>(vt[d]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < Columns; ++j) {
+            const int d = base + j * kSG;
+            if (d < head_dim) op[d] = bf16(acc[j]);
+        }
+    }
+}
+
 struct SdpaPrefillGenericKernel {
     const bf16* Q;
     const bf16* K;
@@ -1427,19 +1453,16 @@ struct SdpaPrefillGenericKernel {
             l += sycl::exp(s - m);
         }
         const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        for (int d = lane; d < head_dim; d += 16) {
-            float acc = 0.0f;
-            for (int t = 0; t <= max_key; ++t) {
-                const bf16* kt = kp + static_cast<size_t>(t) * head_dim;
-                float part = 0.0f;
-                for (int k = 0; k < head_dim; ++k) {
-                    part += static_cast<float>(qp[k]) * static_cast<float>(kt[k]);
-                }
-                const float p = sycl::exp(part * scale - m) * inv_l;
-                acc += p * static_cast<float>(vp[static_cast<size_t>(t) * head_dim + d]);
+        auto probability = [&](int t) {
+            const bf16* kt = kp + static_cast<size_t>(t) * head_dim;
+            float part = 0.0f;
+#pragma unroll 4
+            for (int k = 0; k < head_dim; ++k) {
+                part += static_cast<float>(qp[k]) * static_cast<float>(kt[k]);
             }
-            op[d] = bf16(acc);
-        }
+            return sycl::exp(part * scale - m) * inv_l;
+        };
+        accumulate_prefill_columns<8>(vp, op, lane, head_dim, head_dim, max_key, probability);
     }
 };
 

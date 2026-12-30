@@ -250,6 +250,10 @@ void test_a2_sdpa_prefill(Context& ctx) {
         {64, 96, 32, 8, 2, 128, true},
         {19, 35, 0, 4, 2, 256, false},
         {17, 23, 6, 4, 2, 64, true},
+        {3, 7, 4, 6, 2, 32, true},
+        {5, 29, 0, 3, 3, 47, false},
+        {9, 31, 22, 4, 1, 96, true},
+        {7, 19, 0, 2, 1, 257, false},
     };
     for (const auto& c : cfgs) {
         arena.reset();
@@ -300,6 +304,34 @@ void test_a2_sdpa_prefill(Context& ctx) {
             }
         }
         check_true(errs == 0, "sdpa_prefill_bf16 0 errors");
+    }
+
+    // With keys [2^24, 1, ..., -2^24] and zero, SG16 reduces the first
+    // score to 1. The serial dot for the output rounds it to 0. Check
+    // every column, including the final partial subgroup.
+    {
+        arena.reset();
+        constexpr int D = 257;
+        std::vector<bf16> q(D, bf16(1.0f)), k(2 * D, bf16(0.0f)), v(2 * D, bf16(0.0f)), out(D);
+        k[0] = bf16(16777216.0f);
+        k[1] = bf16(1.0f);
+        k[16] = bf16(-16777216.0f);
+        std::fill_n(v.begin(), D, bf16(1.0f));
+        auto dq = TensorView::make_2d(arena.allocate(D * 2), 1, D, DType::BF16);
+        auto dk = TensorView::make_3d(arena.allocate(2 * D * 2), 1, 2, D, DType::BF16);
+        auto dv = TensorView::make_3d(arena.allocate(2 * D * 2), 1, 2, D, DType::BF16);
+        auto dout = TensorView::make_2d(arena.allocate(D * 2), 1, D, DType::BF16);
+        ctx.copy_sync(dq.data, q.data(), dq.nbytes());
+        ctx.copy_sync(dk.data, k.data(), dk.nbytes());
+        ctx.copy_sync(dv.data, v.data(), dv.nbytes());
+        sdpa_prefill_bf16(ctx, dq, dk, dv, dout, 1, 1, 1, 2, false, 0, 2, 1.0f);
+        ctx.sync_compute();
+        ctx.copy_sync(out.data(), dout.data, dout.nbytes());
+        const bf16 expected(1.0f / (1.0f + std::exp(1.0f)));
+        for (bf16 x : out) {
+            check_true(static_cast<float>(x) == static_cast<float>(expected),
+                       "generic prefill preserves the serial output dot");
+        }
     }
 
     // ESIMD XMX dpas<8, GTile> D=128 GQA + sliding-window ring + fused sigmoid(gate) tests.
