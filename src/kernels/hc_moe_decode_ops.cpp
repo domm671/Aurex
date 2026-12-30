@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 
 namespace aurex {
 
@@ -2310,10 +2311,10 @@ SYCL_ESIMD_FUNCTION inline void run_sdpa_qsa256_p1(
     const float* ks_base = IsInt8 ? (k_scale + kv_head_off) : nullptr;
     const float* vs_base = IsInt8 ? (v_scale + kv_head_off) : nullptr;
 
-    const int total_blks = (eff_len + 3) >> 2;
-    for (int blk = slice; blk < total_blks; blk += split) {
+    // Only the slice that owns the final 1..3 keys needs per-key bounds checks.
+    auto process_block = [&](int blk, auto full_tag) SYCL_ESIMD_FUNCTION {
+        constexpr bool full_blk = decltype(full_tag)::value;
         const int base_t = blk << 2;
-        const bool full_blk = (base_t + 4 <= eff_len);
 
         for (int ld = tid; ld < 16; ld += kWg) {
             const int u = ld >> 2;
@@ -2385,13 +2386,14 @@ SYCL_ESIMD_FUNCTION inline void run_sdpa_qsa256_p1(
             static_cast<uint32_t>(kDotOffInSlot + (h_local * 2 + d_half) * 16), hdots);
         esimd::barrier();
 
-        const esimd_simd<float, 4> d0 = esimd::slm_block_load<float, 4>(
-            static_cast<uint32_t>(kDotOffInSlot + (h_local * 2 + 0) * 16));
-        const esimd_simd<float, 4> d1 = esimd::slm_block_load<float, 4>(
-            static_cast<uint32_t>(kDotOffInSlot + (h_local * 2 + 1) * 16));
+        // Keep our partial in registers and read only the opposite half.
+        const esimd_simd<float, 4> peer = esimd::slm_block_load<float, 4>(
+            static_cast<uint32_t>(kDotOffInSlot + (tid ^ 1) * 16));
+        const esimd_simd<float, 4> d0 = d_half == 0 ? hdots : peer;
+        const esimd_simd<float, 4> d1 = d_half == 0 ? peer : hdots;
         esimd_simd<float, 4> scores = (d0 + d1) * scale;
 
-        if (full_blk) {
+        if constexpr (full_blk) {
             float m01 = (float(scores[0]) > float(scores[1])) ? float(scores[0]) : float(scores[1]);
             float m23 = (float(scores[2]) > float(scores[3])) ? float(scores[2]) : float(scores[3]);
             const float blk_max = (m01 > m23) ? m01 : m23;
@@ -2468,7 +2470,15 @@ SYCL_ESIMD_FUNCTION inline void run_sdpa_qsa256_p1(
                 m = m_new;
             }
         }
-        esimd::barrier();
+        if constexpr (full_blk) esimd::barrier();
+    };
+    const int full_blocks = eff_len >> 2;
+    int blk = slice;
+    for (; blk < full_blocks; blk += split) {
+        process_block(blk, std::true_type{});
+    }
+    if ((eff_len & 3) != 0 && blk == full_blocks) {
+        process_block(blk, std::false_type{});
     }
 
     float* p_dst = partials +
