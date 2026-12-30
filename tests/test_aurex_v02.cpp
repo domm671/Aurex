@@ -75,6 +75,9 @@ void test_a1_sdpa_decode(Context& ctx) {
         {1, 2, 1, 8211, 47, {4095, 4096, 4097, 8191, 8192, 8193, 31, 8211}},
         {1, 1, 1, 4111, 257, {4097}},  // The last key contributes to output dimension 256.
         {1, 1, 1, 8201, 48, {2, 257, 1025, 2048, 2049, 8201}, Pattern::DotCancellation},
+        // A lone key after a full tile must not read a second row.
+        {1, 2, 1, 4097, 160, {1, 15, 16, 17, 1025, 2047, 2048, 2049, 4095, 4096, 4097}},
+        {1, 1, 1, 2049, 513, {2049, 257, 31, 32, 33, 2049}},
         {1, 1, 1, 2053, 1025, {2050}, Pattern::TileCancellation},
     };
 

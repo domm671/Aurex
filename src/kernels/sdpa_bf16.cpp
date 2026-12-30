@@ -1195,26 +1195,29 @@ struct SdpaDecodeGenericKernel {
         sycl::group_barrier(grp);
         const float inv_sum = (*smem)[0];
 
-        // DG2 lowers the key-parallel dot above to mixed BF16/FP32 MAD,
-        // but the original output loop uses a subgroup-uniform FP32 MAD.
-        // These can round differently. Share the latter within each output stripe,
-        // retaining the original accumulation order even when unrolled.
-        auto probability_at = [&](int t) {
-            const bf16* kt = kp + static_cast<size_t>(t) * head_dim;
-            float dot = 0.0f;
-#pragma unroll 4
-            for (int k = 0; k < head_dim; ++k) {
-                dot += static_cast<float>(qp[k]) * static_cast<float>(kt[k]);
-            }
-            return sycl::exp(dot * scale - max_logit) * inv_sum;
-        };
-
-        // The sum reduction has finished reading the raw dots. Reuse the
-        // slots for probabilities, with one writer per subgroup.
+        // The key-parallel dot uses mixed BF16/FP32 MAD on DG2. The
+        // output dot must keep its original serial FP32 order. Pair two
+        // independent keys in a subgroup to share Q loads. For an odd
+        // tile the unused second dot reads the last valid key again.
+        // Prefer one key per subgroup on the smallest static launch.
+        constexpr int kKeys = ScoreCapacity <= 256 ? 1 : 2;
         auto fill_tile = [&](int start, int count) {
-            for (int i = sg_id; i < count; i += 16) {
-                const float p = probability_at(start + i);
-                if (lane == 0) (*smem)[kScoreBase + i] = p;
+            for (int i = kKeys * sg_id; i < count; i += kKeys * 16) {
+                const bf16* k0 = kp + static_cast<size_t>(start + i) * head_dim;
+                const bf16* k1 = i + 1 < count ? k0 + head_dim : k0;
+                float dot0 = 0.0f, dot1 = 0.0f;
+#pragma unroll 4
+                for (int k = 0; k < head_dim; ++k) {
+                    const float q = static_cast<float>(qp[k]);
+                    dot0 += q * static_cast<float>(k0[k]);
+                    if constexpr (kKeys == 2) dot1 += q * static_cast<float>(k1[k]);
+                }
+                const float p0 = sycl::exp(dot0 * scale - max_logit) * inv_sum;
+                const float p1 = kKeys == 2 ? sycl::exp(dot1 * scale - max_logit) * inv_sum : 0.0f;
+                if (lane == 0) {
+                    (*smem)[kScoreBase + i] = p0;
+                    if (kKeys == 2 && i + 1 < count) (*smem)[kScoreBase + i + 1] = p1;
+                }
             }
             sycl::group_barrier(grp);
         };
