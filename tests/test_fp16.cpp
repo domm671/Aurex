@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -490,20 +491,25 @@ void test_rope_f16(Context& ctx) {
     std::printf("  [PASS] Test 4 (FP16 RoPE Q+K & Q-only, full & partial, Eager/L0: 0 errors)\n");
 }
 
-// --- Test 5: SDPA Decode F16 (D=64/128/256/48, aligned + odd, GQA, Eager & L0) ---
+// --- Test 5: SDPA Decode F16 (GQA, generic and specialized, Eager and L0) ---
 void test_sdpa_decode_f16(Context& ctx) {
-    std::printf("[Test 5] FP16 SDPA Decode (GQA, D=64/128/256/48, aligned + odd, Eager & L0)...\n");
+    std::printf("[Test 5] FP16 SDPA Decode (GQA, aligned and odd, Eager/L0)...\n");
     DeviceArena arena(ctx, 64 * 1024 * 1024);
 
-    struct Cfg { int B, Hq, Hkv, S, maxS, D; bool use_l0; };
+    struct Cfg { int B, Hq, Hkv, S, maxS, D; };
     const Cfg cfgs[] = {
-        {2, 16, 8, 512, 512, 128, true},
-        {1,  8, 2,  97, 128, 128, false},
-        {1, 24, 2, 192, 256, 256, true},
-        {1, 12, 2, 137, 256, 256, true},
-        {2,  8, 2,  64,  64,  64, true},
-        {2,  8, 2,  37,  64,  64, false},
-        {1,  4, 2,  29,  29,  48, true},
+        {2, 16, 8, 512, 512, 128},
+        {1,  8, 2,  97, 128, 128},
+        {1, 24, 2, 192, 256, 256},
+        {1, 12, 2, 137, 256, 256},
+        {2,  8, 2,  64,  64,  64},
+        {2,  8, 2,  37,  64,  64},
+        {1,  4, 2,  29,  29,  48},
+        {1,  2, 1, 2047, 2064,  32},
+        {1,  2, 1, 2048, 2048,  47},
+        {1,  2, 1, 2049, 2064,  96},
+        {1,  1, 1, 2049, 2050, 513}, // Four columns per lane plus a partial stripe.
+        {1,  1, 1, 4097, 4100, 160},
     };
     for (const auto& c : cfgs) {
         arena.reset();
@@ -513,6 +519,11 @@ void test_sdpa_decode_f16(Context& ctx) {
         fill_f16(hQ, 901 + c.D + c.S);
         fill_f16(hK, 902 + c.S);
         fill_f16(hV, 903 + c.Hq);
+        for (int kv = 0; kv < kv_bh; ++kv) {
+            const int end = (kv * c.maxS + c.S) * c.D;
+            hV[end - 1] = f16(static_cast<float>(c.S));
+            if (c.S < c.maxS) hV[end] = f16(-static_cast<float>(c.S));
+        }
 
         auto dQ = TensorView::make_3d(arena.allocate(hQ.size() * 2), c.B, c.Hq, c.D, DType::F16);
         auto dK = TensorView::make_4d(arena.allocate(hK.size() * 2), c.B, c.Hkv, c.maxS, c.D, DType::F16);
@@ -522,15 +533,17 @@ void test_sdpa_decode_f16(Context& ctx) {
         ctx.copy_sync(dK.data, hK.data(), dK.nbytes());
         ctx.copy_sync(dV.data, hV.data(), dV.nbytes());
 
-        if (c.use_l0) {
-            L0CmdList cl(ctx);
-            detail::append_sdpa_decode_f16_l0(ctx, cl.handle, dQ, dK, dV, dO, c.Hq, c.Hkv, c.S, c.maxS, 0.0f);
-            cl.close_and_run();
-        } else {
-            sdpa_decode_f16(ctx, dQ, dK, dV, dO, c.Hq, c.Hkv, c.S, c.maxS, 0.0f);
-            ctx.sync_compute();
-        }
+        sdpa_decode_f16(ctx, dQ, dK, dV, dO, c.Hq, c.Hkv, c.S, c.maxS, 0.0f);
+        ctx.sync_compute();
         ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
+
+        std::vector<f16> recorded(hO.size());
+        ctx.sycl_queue().memset(dO.data, 0xff, dO.nbytes()).wait_and_throw();
+        L0CmdList cl(ctx);
+        detail::append_sdpa_decode_f16_l0(ctx, cl.handle, dQ, dK, dV, dO, c.Hq, c.Hkv, c.S, c.maxS, 0.0f);
+        cl.close_and_run();
+        ctx.copy_sync(recorded.data(), dO.data, dO.nbytes());
+        check_true(std::memcmp(hO.data(), recorded.data(), dO.nbytes()) == 0, "sdpa_decode_f16 Eager/L0 parity");
 
         const double scale = 1.0 / std::sqrt(static_cast<double>(c.D));
         int errs = 0;
@@ -564,7 +577,7 @@ void test_sdpa_decode_f16(Context& ctx) {
         }
         check_true(errs == 0, "sdpa_decode_f16 0 errors");
     }
-    std::printf("  [PASS] Test 5 (FP16 SDPA Decode 7 configs D=64/128/256/48 aligned/odd Eager/L0: 0 errors)\n");
+    std::printf("  [PASS] Test 5 (FP16 SDPA Decode generic and specialized Eager/L0 parity and CPU reference)\n");
 }
 
 // --- Test 6: FP16 Eltwise (residual_add, mul, bias_add, silu, gelu, Eager & L0) ---

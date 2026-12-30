@@ -2950,12 +2950,15 @@ struct SdpaDecodeF16GenericKernel {
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
         auto grp = it.get_group();
         auto sg = it.get_sub_group();
-        auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(grp);
+        constexpr int kWG = 128;
+        constexpr int kGroups = kWG / 16;
+        constexpr int kTile = 2048;
+        auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[kGroups + kTile]>(grp);
+        float* cache = &(*smem)[kGroups];
         const int bh = static_cast<int>(it.get_group(0));
         const int lid = static_cast<int>(it.get_local_id(0));
         const int sg_id = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
-        constexpr int kWG = 128;
 
         const int b = bh / num_heads;
         const int h = bh % num_heads;
@@ -2965,58 +2968,86 @@ struct SdpaDecodeF16GenericKernel {
         const f16* vp = V + static_cast<size_t>(kv_bh) * kv_stride * head_dim;
         f16* op = O + static_cast<size_t>(bh) * head_dim;
 
-        float lmax = -INFINITY;
-        for (int t = lid; t < seq_len; t += kWG) {
+        auto dot_at = [&](int t) {
             const f16* kt = kp + static_cast<size_t>(t) * head_dim;
             float dot = 0.0f;
+#pragma unroll 4
             for (int d = 0; d < head_dim; ++d) {
                 dot += static_cast<float>(qp[d]) * static_cast<float>(kt[d]);
             }
+            return dot;
+        };
+
+        // Cache raw dots so scaling and subtraction still round as in the original loop.
+        float lmax = -INFINITY;
+        for (int t = lid; t < seq_len; t += kWG) {
+            const float dot = dot_at(t);
+            if (t < kTile) cache[t] = dot;
             lmax = sycl::fmax(lmax, dot * scale);
         }
         float sg_max = sycl::reduce_over_group(sg, lmax, sycl::maximum<float>{});
         if (lane == 0) (*smem)[sg_id] = sg_max;
         sycl::group_barrier(grp);
         if (sg_id == 0) {
-            const float val = (lane < 8) ? (*smem)[lane] : -INFINITY;
+            const float val = (lane < kGroups) ? (*smem)[lane] : -INFINITY;
             float gmax = sycl::reduce_over_group(sg, val, sycl::maximum<float>{});
             if (lane == 0) (*smem)[0] = gmax;
         }
         sycl::group_barrier(grp);
         const float max_logit = (*smem)[0];
 
+        // Finish reading the maximum before reusing the reduction slots.
+        sycl::group_barrier(grp);
         float lsum = 0.0f;
         for (int t = lid; t < seq_len; t += kWG) {
-            const f16* kt = kp + static_cast<size_t>(t) * head_dim;
-            float dot = 0.0f;
-            for (int d = 0; d < head_dim; ++d) {
-                dot += static_cast<float>(qp[d]) * static_cast<float>(kt[d]);
-            }
-            lsum += sycl::exp(dot * scale - max_logit);
+            const float dot = t < kTile ? cache[t] : dot_at(t);
+            const float weight = sycl::exp(dot * scale - max_logit);
+            if (t < kTile) cache[t] = weight;
+            lsum += weight;
         }
         float sg_sum = sycl::reduce_over_group(sg, lsum, sycl::plus<float>{});
         if (lane == 0) (*smem)[sg_id] = sg_sum;
         sycl::group_barrier(grp);
         if (sg_id == 0) {
-            const float val = (lane < 8) ? (*smem)[lane] : 0.0f;
+            const float val = (lane < kGroups) ? (*smem)[lane] : 0.0f;
             float gsum = sycl::reduce_over_group(sg, val, sycl::plus<float>{});
             if (lane == 0) (*smem)[0] = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
         }
         sycl::group_barrier(grp);
         const float inv_sum = (*smem)[0];
 
-        for (int d = lid; d < head_dim; d += kWG) {
-            float acc = 0.0f;
-            for (int t = 0; t < seq_len; ++t) {
-                const f16* kt = kp + static_cast<size_t>(t) * head_dim;
-                float dot = 0.0f;
-                for (int k = 0; k < head_dim; ++k) {
-                    dot += static_cast<float>(qp[k]) * static_cast<float>(kt[k]);
+        // The sum reduction separates the writes above from reuse of the tile.
+        // Compute the probabilities in key order before consuming each output stripe.
+        constexpr int kCols = 4;
+        for (int col = 0; col < head_dim; col += kCols * kWG) {
+            float acc[kCols] = {};
+            for (int start = 0; start < seq_len;) {
+                const int count = sycl::min(kTile, seq_len - start);
+                if (col == 0 || seq_len > kTile) {
+                    if (start || col) sycl::group_barrier(grp);
+                    for (int i = lid; i < count; i += kWG) {
+                        const float w = start == 0 && col == 0 ? cache[i] :
+                                        sycl::exp(dot_at(start + i) * scale - max_logit);
+                        cache[i] = w * inv_sum;
+                    }
+                    sycl::group_barrier(grp);
                 }
-                const float p = sycl::exp(dot * scale - max_logit) * inv_sum;
-                acc += p * static_cast<float>(vp[static_cast<size_t>(t) * head_dim + d]);
+#pragma unroll
+                for (int j = 0; j < kCols; ++j) {
+                    const int d = col + j * kWG + lid;
+                    if (d < head_dim) {
+                        for (int i = 0; i < count; ++i) {
+                            acc[j] += cache[i] * static_cast<float>(vp[static_cast<size_t>(start + i) * head_dim + d]);
+                        }
+                    }
+                }
+                start += count;
             }
-            op[d] = static_cast<f16>(acc);
+#pragma unroll
+            for (int j = 0; j < kCols; ++j) {
+                const int d = col + j * kWG + lid;
+                if (d < head_dim) op[d] = static_cast<f16>(acc[j]);
+            }
         }
     }
 };
