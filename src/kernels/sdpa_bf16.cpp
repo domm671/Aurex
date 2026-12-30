@@ -890,6 +890,15 @@ struct SdpaDecodeOrder1Kernel {
     static constexpr int kPartStride = 2 + kPerLane;
     static constexpr int kPartFloats = Split * kLanes * kPartStride;
 
+    // With one eight-key slice, omit all unused slices from fixed
+    // launches. GraphControl still needs room for future longer replays.
+    static constexpr int launch_size(int seq_len) {
+        if constexpr (!AlignedSeq && kUnroll == 8) {
+            if (seq_len <= kUnroll) return kLanes;
+        }
+        return kWG;
+    }
+
     const bf16* Q;
     const bf16* K;
     const bf16* V;
@@ -1688,9 +1697,10 @@ void launch_decode_order1_eager(Context& ctx, const TensorView& Q,
                                 int num_heads, int num_kv_heads,
                                 int seq_len, int kv_stride, float scale) {
     using KT = SdpaDecodeOrder1Kernel<HeadDim, Split, AlignedSeq>;
+    const size_t wg = KT::launch_size(seq_len);
     ctx.sycl_queue().parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(bh_total) * KT::kWG),
-                          sycl::range<1>(KT::kWG)),
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(bh_total) * wg),
+                          sycl::range<1>(wg)),
         KT{Q.ptr<bf16>(), K.ptr<bf16>(), V.ptr<bf16>(), Out.ptr<bf16>(),
            num_heads, num_kv_heads, seq_len, kv_stride, scale});
 }
@@ -1718,7 +1728,7 @@ std::string append_decode_order1_l0(Context& ctx, ze_command_list_handle_t cmd_l
     ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(seq_len), &seq_len), "sdpa arg6");
     ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(kv_stride), &kv_stride), "sdpa arg7");
     ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(scale), &scale), "sdpa arg8");
-    ze_check(zeKernelSetGroupSize(zk, KT::kWG, 1, 1), "setGroupSize(sdpa_decode)");
+    ze_check(zeKernelSetGroupSize(zk, KT::launch_size(seq_len), 1, 1), "setGroupSize(sdpa_decode)");
     ze_group_count_t d{static_cast<uint32_t>(bh_total), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
              "append(sdpa_decode)");
