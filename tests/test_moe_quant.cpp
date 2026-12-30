@@ -2131,20 +2131,24 @@ void test_phase2_llm_ext_ops(Context& ctx) {
         std::printf("  [PASS] dequant_nf4_bf16 (8x8 coalesced transpose, row-major & non-divisible flat absmax)\n");
     }
 
-    // 8. sdpa_prefill_bshd_bf16 (bidi D=72 + masked D=64)
+    // 8. sdpa_prefill_bshd_bf16 (flash and generic columns, with and without masks)
     {
-        for (int hd : {64, 72}) {
+        for (int hd : {64, 72, 32, 47, 96, 257}) {
             const int sq = 11, skv = 13, nh = 4, nkv = 2;
-            const bool use_mask = (hd == 64);
+            const bool use_mask = (hd == 64 || hd == 47 || hd == 96 || hd == 257);
+            const bool causal = (hd == 47 || hd == 257);
+            const int start = causal ? skv - sq : 0;
             std::vector<bf16> hQ(sq * nh * hd), hK(skv * nkv * hd), hV(skv * nkv * hd);
             std::vector<float> hMask(sq * skv, 0.0f);
-            for (auto& v : hQ) v = bf16(dist(rng) * 0.5f);
-            for (auto& v : hK) v = bf16(dist(rng) * 0.5f);
-            for (auto& v : hV) v = bf16(dist(rng) * 0.5f);
+            auto extra_rng = rng;
+            auto& input_rng = (hd == 64 || hd == 72) ? rng : extra_rng;
+            for (auto& v : hQ) v = bf16(dist(input_rng) * 0.5f);
+            for (auto& v : hK) v = bf16(dist(input_rng) * 0.5f);
+            for (auto& v : hV) v = bf16(dist(input_rng) * 0.5f);
             if (use_mask) {
                 for (int q = 0; q < sq; ++q)
                     for (int k = 0; k < skv; ++k)
-                        hMask[q * skv + k] = (k > q + 2) ? -1e30f : 0.0f;
+                        hMask[q * skv + k] = (hd == 64 ? k > q + 2 : (k > 0 && k % 5 == 0)) ? -1e30f : 0.0f;
             }
             auto* dQ = static_cast<bf16*>(arena.allocate(hQ.size() * 2));
             auto* dK = static_cast<bf16*>(arena.allocate(hK.size() * 2));
@@ -2162,7 +2166,7 @@ void test_phase2_llm_ext_ops(Context& ctx) {
                                    TensorView::make_2d(dK, skv, nkv * hd, DType::BF16),
                                    TensorView::make_2d(dV, skv, nkv * hd, DType::BF16),
                                    TensorView::make_2d(dO, sq, nh * hd, DType::BF16),
-                                   nh, nkv, sq, skv, false, 0, sc,
+                                   nh, nkv, sq, skv, causal, start, sc,
                                    use_mask ? &m_view : nullptr);
             ctx.sync_compute();
             std::vector<bf16> got(sq * nh * hd);
@@ -2171,8 +2175,9 @@ void test_phase2_llm_ext_ops(Context& ctx) {
                 for (int h = 0; h < nh; ++h) {
                     const int kvh = h / (nh / nkv);
                     std::vector<float> s(skv);
+                    const int n = causal ? q + start + 1 : skv;
                     float mx = -1e30f;
-                    for (int k = 0; k < skv; ++k) {
+                    for (int k = 0; k < n; ++k) {
                         float dot = 0.0f;
                         for (int d = 0; d < hd; ++d)
                             dot += static_cast<float>(hQ[(q * nh + h) * hd + d]) *
@@ -2181,19 +2186,19 @@ void test_phase2_llm_ext_ops(Context& ctx) {
                         mx = std::max(mx, s[k]);
                     }
                     float l = 0.0f;
-                    for (int k = 0; k < skv; ++k) { s[k] = std::exp(s[k] - mx); l += s[k]; }
+                    for (int k = 0; k < n; ++k) { s[k] = std::exp(s[k] - mx); l += s[k]; }
                     for (int d = 0; d < hd; ++d) {
                         float ref = 0.0f;
-                        for (int k = 0; k < skv; ++k)
+                        for (int k = 0; k < n; ++k)
                             ref += (s[k] / l) * static_cast<float>(hV[(k * nkv + kvh) * hd + d]);
-                        if (std::fabs(static_cast<float>(got[(q * nh + h) * hd + d]) - ref) > 0.025f) {
+                        if (!(std::fabs(static_cast<float>(got[(q * nh + h) * hd + d]) - ref) <= 0.025f)) {
                             throw std::runtime_error("sdpa_prefill_bshd_bf16 mismatch");
                         }
                     }
                 }
             }
         }
-        std::printf("  [PASS] sdpa_prefill_bshd_bf16 (bidi D=72 & masked D=64)\n");
+        std::printf("  [PASS] sdpa_prefill_bshd_bf16 (flash and generic columns)\n");
     }
 
     // 9. resample2d_f16 (2x nearest)

@@ -1647,21 +1647,18 @@ struct SdpaPrefillBshdGenericKernel {
             l += sycl::exp(s - m);
         }
         const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        for (int d = lane; d < head_dim; d += 16) {
-            float acc = 0.0f;
-            for (int t = 0; t <= max_key; ++t) {
-                const bf16* kt = kp + static_cast<size_t>(t) * kv_dim;
-                float part = 0.0f;
-                for (int k = 0; k < head_dim; ++k) {
-                    part += static_cast<float>(qp[k]) * static_cast<float>(kt[k]);
-                }
-                float s = part * scale;
-                if (mp) s += mp[t];
-                const float p = sycl::exp(s - m) * inv_l;
-                acc += p * static_cast<float>(vp[static_cast<size_t>(t) * kv_dim + d]);
+        auto probability = [&](int t) {
+            const bf16* kt = kp + static_cast<size_t>(t) * kv_dim;
+            float part = 0.0f;
+#pragma unroll 4
+            for (int k = 0; k < head_dim; ++k) {
+                part += static_cast<float>(qp[k]) * static_cast<float>(kt[k]);
             }
-            op[d] = bf16(acc);
-        }
+            float s = part * scale;
+            if (mp) s += mp[t];
+            return sycl::exp(s - m) * inv_l;
+        };
+        accumulate_prefill_columns<8>(vp, op, lane, head_dim, kv_dim, max_key, probability);
     }
 };
 
