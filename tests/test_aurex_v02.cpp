@@ -50,12 +50,18 @@ void test_a1_sdpa_decode(Context& ctx) {
         std::vector<int> lengths;
         Pattern pattern = Pattern::Random;
     };
+    // One long-context graph per specialized dimension. Cross both boundaries,
+    // then shrink from many full tiles plus a one-key tail to just one key.
+    const std::vector<int> long_lengths = {2047, 2048, 2049, 4095, 4096, 4097, 1};
     const Cfg cfgs[] = {
         // Switch one control graph between aligned and tail lengths (tiles of 128 or 32).
         {2, 16, 8, 512, 128, {512, 129, 128}},  // GQA 2:1
         {1, 24, 2, 256, 256, {193, 192, 31}},   // GQA 12:1, padded kv_stride
         {2, 8, 2, 257, 64, {37, 128, 257, 37}},
         {1, 1, 1, 128, 64, {2, 128}, Pattern::LaneCancellation},
+        {1, 1, 1, 4224, 64, long_lengths},
+        {1, 1, 1, 4224, 128, long_lengths},
+        {1, 1, 1, 4224, 256, long_lengths},
         {1, 4, 2, 29, 48, {29}},
         {2, 6, 2, 256, 47, {256}},
         {1, 2, 1, 269, 257, {257}},   // More output dimensions than work-items
@@ -112,9 +118,14 @@ void test_a1_sdpa_decode(Context& ctx) {
             hV[c.D] = bf16(-1.0f);
             for (int t = 2; t < c.maxS; ++t) hK[t * c.D] = bf16(-1024.0f);
         } else {
-            // Make a missing final key visible even under the CPU reference tolerance.
+            // Mark the last valid and first excluded keys in different columns.
+            // Adjacent lengths can share a key without overwriting either marker.
             for (int kv = 0; kv < kv_bh; ++kv) {
-                for (int seq : c.lengths) hV[(kv * c.maxS + seq) * c.D - 1] = bf16(static_cast<float>(seq));
+                for (int seq : c.lengths) {
+                    const int end = (kv * c.maxS + seq) * c.D;
+                    hV[end - 1] = bf16(static_cast<float>(seq));
+                    if (seq < c.maxS) hV[end] = bf16(-static_cast<float>(seq));
+                }
             }
         }
 
