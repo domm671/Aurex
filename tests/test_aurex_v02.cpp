@@ -50,19 +50,20 @@ void test_a1_sdpa_decode(Context& ctx) {
         std::vector<int> lengths;
         Pattern pattern = Pattern::Random;
     };
-    // One long-context graph per specialized dimension. Cross both boundaries,
-    // then shrink from many full tiles plus a one-key tail to just one key.
+    // Replay one graph across partial slices, a complete block and a
+    // one-key tail. Even slices missing from the tail retain earlier keys.
     const std::vector<int> long_lengths = {
-        1, 4, 5, 8, 9, 31, 32, 33, 127, 128, 129, 2047, 2048, 2049, 4095, 4096, 4097, 1};
+        1, 4, 5, 8, 9, 31, 32, 33, 127, 128, 129, 2047, 2048, 2049,
+        4095, 4096, 4097, 4104, 4105, 4112, 4127, 4128, 4129, 4223, 4224, 4225, 1};
     const Cfg cfgs[] = {
         // Switch one control graph between aligned and tail lengths (tiles of 128 or 32).
         {2, 16, 8, 512, 128, {512, 129, 128}},  // GQA 2:1
         {1, 24, 2, 256, 256, {193, 192, 31}},   // GQA 12:1, padded kv_stride
         {2, 8, 2, 257, 64, {37, 128, 257, 37}},
         {1, 1, 1, 128, 64, {2, 128}, Pattern::LaneCancellation},
-        {1, 1, 1, 4224, 64, long_lengths},
-        {1, 1, 1, 4224, 128, long_lengths},
-        {1, 1, 1, 4224, 256, long_lengths},
+        {1, 1, 1, 4240, 64, long_lengths},
+        {1, 1, 1, 4240, 128, long_lengths},
+        {1, 1, 1, 4240, 256, long_lengths},
         {1, 4, 2, 29, 48, {29}},
         {2, 6, 2, 256, 47, {256}},
         {1, 2, 1, 269, 257, {257}},   // More output dimensions than work-items
