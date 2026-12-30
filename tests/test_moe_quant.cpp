@@ -3847,6 +3847,38 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             }
         }
 
+        // The first radix digit below the shared histogram prefix is
+        // sufficient here. Every winning score is above the bucket floor.
+        {
+            arena.rewind(0);
+            constexpr int blocks = 2048, top = 512;
+            std::vector<bf16> q(512, bf16(0.f)), k(blocks * 128, bf16(0.f));
+            q[0] = bf16(1.f);
+            for (int b = 0; b < blocks; ++b) {
+                k[b * 128] = bf16(b % 4 == 2 ? 1.03125f : 1.f);
+            }
+            auto* dq = static_cast<bf16*>(arena.allocate(q.size() * 2));
+            auto* dk = static_cast<bf16*>(arena.allocate(k.size() * 2));
+            auto* ds = static_cast<float*>(arena.allocate(blocks * sizeof(float)));
+            auto* di = static_cast<int32_t*>(arena.allocate((top + 4) * sizeof(int32_t)));
+            auto* dc = static_cast<GraphControl*>(arena.allocate(sizeof(GraphControl)));
+            GraphControl ctrl{};
+            ctrl.seq_len = blocks * 4;
+            ctrl.step = ctrl.seq_len - 1;
+            ctx.copy_sync(dq, q.data(), q.size() * 2);
+            ctx.copy_sync(dk, k.data(), k.size() * 2);
+            ctx.copy_sync(dc, &ctrl, sizeof(ctrl));
+            run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+                return detail::append_qsa_score_and_select_blocks_ctrl_l0(
+                    ctx, cl, dq, dk, ds, di, dc, 1, blocks, top);
+            });
+            std::vector<int32_t> ids(top);
+            ctx.copy_sync(ids.data(), di, top * sizeof(int32_t));
+            for (int i = 0; i < top; ++i) {
+                check_true(ids[i] == 4 * i + 2, "QSA full radix bucket selection");
+            }
+        }
+
         // 4d. append_qsa_kv_stream_resolve_ctrl_l0 (INT8 + BF16 miss copy & hit resolve)
         {
             auto run_stream_resolve = [&](bool is_i8) {

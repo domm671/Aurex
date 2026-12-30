@@ -7148,6 +7148,10 @@ struct EsimdQsaSelectTopKBlocksFastKernel {
                 prefix |= (digit << static_cast<uint32_t>(shift));
                 pmask |= (0xFu << static_cast<uint32_t>(shift));
                 esimd::barrier();
+                // If the whole bucket fits, its lower bound is a sufficient
+                // threshold. All larger keys win, and rank covers every tie
+                // at the bound. The histogram and decision are group-uniform.
+                if (rank == static_cast<int>(wg_bins[digit])) break;
             }
 
             int my_gt = 0, my_eq = 0;
