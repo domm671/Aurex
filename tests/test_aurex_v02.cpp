@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -40,15 +41,25 @@ void fill_i8(std::vector<int8_t>& v, uint32_t seed) {
 
 // --- Test A1: bf16 Decode SDPA (SDPA_ORDER=1 aligned + tail + GQA + D=64/128/256 + generic) ---
 void test_a1_sdpa_decode(Context& ctx) {
-    std::printf("[Test A1] bf16 Decode SDPA (SDPA_ORDER=1, GQA, D=64/128/256/48, aligned + odd)...\n");
+    std::printf("[Test A1] bf16 Decode SDPA (SDPA_ORDER=1, GQA, specialized + generic, aligned + odd)...\n");
     DeviceArena arena(ctx, 64 * 1024 * 1024);
 
-    struct Cfg { int B, Hq, Hkv, S, maxS, D; };
+    struct Cfg {
+        int B, Hq, Hkv, maxS, D;
+        std::vector<int> lengths;
+        bool cancellation = false;
+    };
     const Cfg cfgs[] = {
-        {2, 16, 8, 512, 512, 128},  // Aligned ORDER=1 fast path, GQA 2:1
-        {1, 24, 2, 193, 256, 256},  // Qwen4Exp GQA 12:1, D=256, odd seq + padded kv_stride
-        {2, 8, 2, 37, 64, 64},      // D=64, GQA 4:1, odd short seq
-        {1, 4, 2, 29, 29, 48},      // Generic fallback D=48
+        {2, 16, 8, 512, 128, {512}},  // Aligned ORDER=1 fast path, GQA 2:1
+        {1, 24, 2, 256, 256, {193}},  // GQA 12:1, odd seq + padded kv_stride
+        {2, 8, 2, 64, 64, {37}},
+        {1, 4, 2, 29, 48, {29}},
+        {2, 6, 2, 256, 47, {256}},
+        {1, 2, 1, 269, 257, {257}},   // More output dimensions than work-items
+        {1, 6, 2, 1024, 96, {1024}},
+        {1, 4, 2, 1031, 80, {1025}},
+        {1, 4, 2, 2053, 48, {2048, 2049, 2048}},  // One control graph across the cache limit
+        {1, 1, 1, 2049, 48, {2049, 2, 257, 1025, 2048}, true},
     };
 
     for (const auto& c : cfgs) {
@@ -57,8 +68,29 @@ void test_a1_sdpa_decode(Context& ctx) {
         const int kv_bh = c.B * c.Hkv;
         std::vector<bf16> hQ(bh * c.D), hK(kv_bh * c.maxS * c.D), hV(kv_bh * c.maxS * c.D), hO(bh * c.D);
         fill_bf16(hQ, 101 + c.D);
-        fill_bf16(hK, 202 + c.S);
+        fill_bf16(hK, 202 + c.lengths.front());
         fill_bf16(hV, 303 + c.Hq);
+        const bool generic = c.D != 64 && c.D != 128 && c.D != 256;
+        if (c.cancellation) {
+            // The middle term is 3/4 ULP at 64. Cancellation makes the
+            // difference between mixed and FP32 MAD visible after BF16 rounding.
+            // Keys after the first two have exactly zero FP32 softmax weight.
+            std::fill(hQ.begin(), hQ.end(), bf16(0.0f));
+            std::fill(hK.begin(), hK.end(), bf16(0.0f));
+            std::fill(hV.begin(), hV.end(), bf16(0.0f));
+            hQ[0] = hQ[2] = hK[0] = bf16(8.0f);
+            hQ[1] = bf16(3.0f / 1024);
+            hK[1] = bf16(2.0f / 1024);
+            hK[2] = bf16(-8.0f);
+            hV[0] = bf16(1.0f);
+            hV[c.D] = bf16(-1.0f);
+            for (int t = 2; t < c.maxS; ++t) hK[t * c.D] = bf16(-1024.0f);
+        } else if (generic) {
+            // Make a missing final key visible even under the CPU reference tolerance.
+            for (int kv = 0; kv < kv_bh; ++kv) {
+                for (int seq : c.lengths) hV[(kv * c.maxS + seq) * c.D - 1] = bf16(static_cast<float>(seq));
+            }
+        }
 
         auto dQ = TensorView::make_3d(arena.allocate(hQ.size() * 2), c.B, c.Hq, c.D, DType::BF16);
         auto dK = TensorView::make_4d(arena.allocate(hK.size() * 2), c.B, c.Hkv, c.maxS, c.D, DType::BF16);
@@ -68,57 +100,98 @@ void test_a1_sdpa_decode(Context& ctx) {
         ctx.copy_sync(dK.data, hK.data(), dK.nbytes());
         ctx.copy_sync(dV.data, hV.data(), dV.nbytes());
 
-        // Test via GraphBuilder (native L0 Regular Command List + ABI check!)
         DeviceArena work(ctx, 4 * 1024 * 1024);
-        GraphBuilder gb(ctx, work);
-        auto tQ = gb.bind_external(dQ), tK = gb.bind_external(dK), tV = gb.bind_external(dV), tO = gb.bind_external(dO);
-        gb.sdpa_decode_bf16(tQ, tK, tV, c.Hq, c.Hkv, c.S, c.maxS, 0.0f, tO);
-        ExecutableGraph g = gb.compile(true);
-        g.replay(true);
-        ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
+        auto record = [&](int fixed_seq) {
+            GraphBuilder gb(ctx, work);
+            auto tQ = gb.bind_external(dQ), tK = gb.bind_external(dK);
+            auto tV = gb.bind_external(dV), tO = gb.bind_external(dO);
+            if (fixed_seq > 0) {
+                gb.sdpa_decode_bf16(tQ, tK, tV, c.Hq, c.Hkv, fixed_seq, c.maxS, 0.0f, tO);
+            } else {
+                gb.sdpa_decode_bf16_ctrl(tQ, tK, tV, c.Hq, c.Hkv, c.maxS, 0.0f, tO);
+            }
+            return gb.compile(true);
+        };
+        ExecutableGraph dynamic;
+        if (generic) dynamic = record(0);
+        std::vector<bf16> uncached;
+        auto poison = [&] { ctx.sycl_queue().memset(dO.data, 0xff, dO.nbytes()).wait_and_throw(); };
+        for (int seq : c.lengths) {
+            poison();
+            record(seq).replay(true);
+            ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
+            if (c.cancellation) {
+                if (seq == c.maxS) uncached = hO;
+                else check_true(std::memcmp(hO.data(), uncached.data(), dO.nbytes()) == 0,
+                                "generic SDPA cached vs three-pass cancellation");
+            }
 
-        const double scale = 1.0 / std::sqrt(static_cast<double>(c.D));
-        int errs = 0;
-        double max_err = 0.0;
-        for (int idx = 0; idx < bh; ++idx) {
-            const int b = idx / c.Hq;
-            const int h = idx % c.Hq;
-            const int kvh = b * c.Hkv + h / (c.Hq / c.Hkv);
-            std::vector<double> scores(c.S);
-            double mx = -1e30;
-            for (int t = 0; t < c.S; ++t) {
-                double dot = 0.0;
+            if (generic) {
+                std::vector<bf16> other(hO.size());
+                auto check_bits = [&](const char* path) {
+                    ctx.copy_sync(other.data(), dO.data, dO.nbytes());
+                    const bool same = std::memcmp(other.data(), hO.data(), dO.nbytes()) == 0;
+                    if (!same) {
+                        std::fprintf(stderr, "SDPA decode D=%d S=%d differs from static L0\n", c.D, seq);
+                    }
+                    check_true(same, path);
+                };
+                poison();
+                sdpa_decode_bf16(ctx, dQ, dK, dV, dO, c.Hq, c.Hkv, seq, c.maxS);
+                ctx.sync_compute();
+                check_bits("generic SDPA eager");
+
+                GraphControl ctrl{};
+                ctrl.seq_len = seq;
+                dynamic.update_control(ctrl);
+                poison();
+                dynamic.replay(true);
+                check_bits("generic SDPA GraphControl");
+            }
+
+            const double scale = 1.0 / std::sqrt(static_cast<double>(c.D));
+            int errs = 0;
+            double max_err = 0.0;
+            for (int idx = 0; idx < bh; ++idx) {
+                const int b = idx / c.Hq;
+                const int h = idx % c.Hq;
+                const int kvh = b * c.Hkv + h / (c.Hq / c.Hkv);
+                std::vector<double> scores(seq);
+                double mx = -1e30;
+                for (int t = 0; t < seq; ++t) {
+                    double dot = 0.0;
+                    for (int d = 0; d < c.D; ++d) {
+                        dot += static_cast<double>(static_cast<float>(hQ[idx * c.D + d])) *
+                               static_cast<double>(static_cast<float>(hK[(static_cast<size_t>(kvh) * c.maxS + t) * c.D + d]));
+                    }
+                    scores[t] = dot * scale;
+                    mx = std::max(mx, scores[t]);
+                }
+                double denom = 0.0;
+                for (int t = 0; t < seq; ++t) {
+                    scores[t] = std::exp(scores[t] - mx);
+                    denom += scores[t];
+                }
                 for (int d = 0; d < c.D; ++d) {
-                    dot += static_cast<double>(static_cast<float>(hQ[idx * c.D + d])) *
-                           static_cast<double>(static_cast<float>(hK[(static_cast<size_t>(kvh) * c.maxS + t) * c.D + d]));
+                    double acc = 0.0;
+                    for (int t = 0; t < seq; ++t) {
+                        acc += (scores[t] / denom) *
+                               static_cast<double>(static_cast<float>(hV[(static_cast<size_t>(kvh) * c.maxS + t) * c.D + d]));
+                    }
+                    const float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                    const float got = static_cast<float>(hO[idx * c.D + d]);
+                    const double diff = std::abs(static_cast<double>(got) - ref);
+                    max_err = std::max(max_err, diff);
+                    if (!(diff <= 2e-2 + 2e-2 * std::abs(ref)) || std::isnan(got)) ++errs;
                 }
-                scores[t] = dot * scale;
-                mx = std::max(mx, scores[t]);
             }
-            double denom = 0.0;
-            for (int t = 0; t < c.S; ++t) {
-                scores[t] = std::exp(scores[t] - mx);
-                denom += scores[t];
+            if (errs != 0) {
+                std::fprintf(stderr, "SDPA decode fail D=%d S=%d errs=%d max_err=%.4f\n", c.D, seq, errs, max_err);
             }
-            for (int d = 0; d < c.D; ++d) {
-                double acc = 0.0;
-                for (int t = 0; t < c.S; ++t) {
-                    acc += (scores[t] / denom) *
-                           static_cast<double>(static_cast<float>(hV[(static_cast<size_t>(kvh) * c.maxS + t) * c.D + d]));
-                }
-                const float ref = static_cast<float>(bf16(static_cast<float>(acc)));
-                const float got = static_cast<float>(hO[idx * c.D + d]);
-                const double diff = std::abs(static_cast<double>(got) - ref);
-                max_err = std::max(max_err, diff);
-                if (!(diff <= 2e-2 + 2e-2 * std::abs(ref)) || std::isnan(got)) ++errs;
-            }
+            check_true(errs == 0, "sdpa_decode_bf16 0 errors");
         }
-        if (errs != 0) {
-            std::fprintf(stderr, "SDPA decode fail D=%d S=%d errs=%d max_err=%.4f\n", c.D, c.S, errs, max_err);
-        }
-        check_true(errs == 0, "sdpa_decode_bf16 0 errors");
     }
-    std::printf("  [PASS] Test A1 (4 decode configs incl. ORDER=1 D=128/256/64 & GQA 12:1: 0 errors)\n");
+    std::printf("  [PASS] Test A1 (decode CPU reference + generic Eager/L0/GraphControl bit parity)\n");
 }
 
 // --- Test A2: bf16 Prefill SDPA (Causal + Bidi + GQA) ---
