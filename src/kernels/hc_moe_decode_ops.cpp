@@ -2988,7 +2988,8 @@ struct EsimdGdnDecode2StepBf16Kernel {
     static constexpr int kRed3Off = 4480;     // 128 B
     static constexpr int kRedBufOff = 4608;   // 16384 B (32 * 128 * 4)
     static constexpr int kStage2Off = 20992;  // 2048 B  (4 * 128 * 4)
-    static constexpr int kSlmBytes = 23040;   // 22.5 KB
+    static constexpr int kGateOff = kStage2Off + 2048;
+    static constexpr int kSlmBytes = kGateOff + 16;
 
     const bf16* linear_all;
     const bf16* conv_w;
@@ -3077,6 +3078,23 @@ struct EsimdGdnDecode2StepBf16Kernel {
             esimd::slm_scalar_store<float>(static_cast<uint32_t>(kRed2Off + tid * 4), reduce4(q1 * q1));
             esimd::slm_scalar_store<float>(static_cast<uint32_t>(kRed3Off + tid * 4), reduce4(k1 * k1));
         }
+        // The second half of the work-group is idle during convolution.
+        // Publish the per-head gates before the existing reduction barrier.
+        if (tid == 32) {
+            const float neg_exp_a = -esimd::exp(a_log[hv]);
+            const float dtb = static_cast<float>(dt_bias[hv]);
+            const bf16* a0_ptr = lin0 + qkv_dim + v_dim;
+            const float beta0 = 1.0f / (1.0f + esimd::exp(-static_cast<float>((a0_ptr + v_heads)[hv])));
+            const float decay0 = esimd::exp(esimd_softplus_scalar(static_cast<float>(a0_ptr[hv]) + dtb) * neg_exp_a);
+
+            const bf16* a1_ptr = lin1 + qkv_dim + v_dim;
+            const float beta1 = 1.0f / (1.0f + esimd::exp(-static_cast<float>((a1_ptr + v_heads)[hv])));
+            const float decay1 = esimd::exp(esimd_softplus_scalar(static_cast<float>(a1_ptr[hv]) + dtb) * neg_exp_a);
+            esimd::slm_scalar_store<float>(kGateOff, beta0);
+            esimd::slm_scalar_store<float>(kGateOff + 4, decay0);
+            esimd::slm_scalar_store<float>(kGateOff + 8, beta1);
+            esimd::slm_scalar_store<float>(kGateOff + 12, decay1);
+        }
         esimd::barrier();
 
         if (tid < 32) {
@@ -3092,15 +3110,10 @@ struct EsimdGdnDecode2StepBf16Kernel {
         }
         esimd::barrier();
 
-        const float neg_exp_a = -esimd::exp(a_log[hv]);
-        const float dtb = static_cast<float>(dt_bias[hv]);
-        const bf16* a0_ptr = lin0 + qkv_dim + v_dim;
-        const float beta0 = 1.0f / (1.0f + esimd::exp(-static_cast<float>((a0_ptr + v_heads)[hv])));
-        const float decay0 = esimd::exp(esimd_softplus_scalar(static_cast<float>(a0_ptr[hv]) + dtb) * neg_exp_a);
-
-        const bf16* a1_ptr = lin1 + qkv_dim + v_dim;
-        const float beta1 = 1.0f / (1.0f + esimd::exp(-static_cast<float>((a1_ptr + v_heads)[hv])));
-        const float decay1 = esimd::exp(esimd_softplus_scalar(static_cast<float>(a1_ptr[hv]) + dtb) * neg_exp_a);
+        const float beta0 = esimd::slm_scalar_load<float>(kGateOff);
+        const float decay0 = esimd::slm_scalar_load<float>(kGateOff + 4);
+        const float beta1 = esimd::slm_scalar_load<float>(kGateOff + 8);
+        const float decay1 = esimd::slm_scalar_load<float>(kGateOff + 12);
 
         const esimd_simd<float, 4> k0_rows = esimd::slm_block_load<float, 4>(static_cast<uint32_t>(kK0Off + r0 * 4));
         const esimd_simd<float, 4> q0_rows = esimd::slm_block_load<float, 4>(static_cast<uint32_t>(kQ0Off + r0 * 4));
