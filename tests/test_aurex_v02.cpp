@@ -44,16 +44,18 @@ void test_a1_sdpa_decode(Context& ctx) {
     std::printf("[Test A1] bf16 Decode SDPA (SDPA_ORDER=1, GQA, specialized + generic, aligned + odd)...\n");
     DeviceArena arena(ctx, 64 * 1024 * 1024);
 
-    enum class Pattern { Random, DotCancellation, TileCancellation };
+    enum class Pattern { Random, LaneCancellation, DotCancellation, TileCancellation };
     struct Cfg {
         int B, Hq, Hkv, maxS, D;
         std::vector<int> lengths;
         Pattern pattern = Pattern::Random;
     };
     const Cfg cfgs[] = {
-        {2, 16, 8, 512, 128, {512}},  // Aligned ORDER=1 fast path, GQA 2:1
-        {1, 24, 2, 256, 256, {193}},  // GQA 12:1, odd seq + padded kv_stride
-        {2, 8, 2, 64, 64, {37}},
+        // Switch one control graph between aligned and tail lengths (tiles of 128 or 32).
+        {2, 16, 8, 512, 128, {512, 129, 128}},  // GQA 2:1
+        {1, 24, 2, 256, 256, {193, 192, 31}},   // GQA 12:1, padded kv_stride
+        {2, 8, 2, 257, 64, {37, 128, 257, 37}},
+        {1, 1, 1, 128, 64, {2, 128}, Pattern::LaneCancellation},
         {1, 4, 2, 29, 48, {29}},
         {2, 6, 2, 256, 47, {256}},
         {1, 2, 1, 269, 257, {257}},   // More output dimensions than work-items
@@ -76,8 +78,18 @@ void test_a1_sdpa_decode(Context& ctx) {
         fill_bf16(hQ, 101 + c.D);
         fill_bf16(hK, 202 + c.lengths.front());
         fill_bf16(hV, 303 + c.Hq);
-        const bool generic = c.D != 64 && c.D != 128 && c.D != 256;
-        if (c.pattern == Pattern::TileCancellation) {
+        if (c.pattern == Pattern::LaneCancellation) {
+            // D=64: Q * scale = 1. Key 0 reduces to float4(0, 1, A, -A).
+            // (x+y)+(z+w) preserves 1, but a serial sum of lanes or components loses it.
+            constexpr int stride = 64 / 32;
+            std::fill(hQ.begin(), hQ.end(), bf16(8.0f));
+            std::fill(hK.begin(), hK.end(), bf16(0.0f));
+            std::fill(hV.begin(), hV.end(), bf16(0.0f));
+            hK[0] = hK[6 * stride] = bf16(0x1p25f);
+            hK[4 * stride] = hK[7 * stride] = bf16(-0x1p25f);
+            for (int t = 0; t < c.maxS; ++t) hK[t * c.D + stride] = bf16(1.0f);
+            hV[0] = bf16(1.0f);
+        } else if (c.pattern == Pattern::TileCancellation) {
             // Uniform probabilities. In key order, +1 and -1 cancel before
             // the tiny term is added. A separately summed tail loses that term.
             std::fill(hQ.begin(), hQ.end(), bf16(0.0f));
@@ -99,7 +111,7 @@ void test_a1_sdpa_decode(Context& ctx) {
             hV[0] = bf16(1.0f);
             hV[c.D] = bf16(-1.0f);
             for (int t = 2; t < c.maxS; ++t) hK[t * c.D] = bf16(-1024.0f);
-        } else if (generic) {
+        } else {
             // Make a missing final key visible even under the CPU reference tolerance.
             for (int kv = 0; kv < kv_bh; ++kv) {
                 for (int seq : c.lengths) hV[(kv * c.maxS + seq) * c.D - 1] = bf16(static_cast<float>(seq));
@@ -126,15 +138,25 @@ void test_a1_sdpa_decode(Context& ctx) {
             }
             return gb.compile(true);
         };
-        ExecutableGraph dynamic;
-        if (generic) dynamic = record(0);
-        std::vector<bf16> cancellation_ref;
+        auto dynamic = record(0);
+        std::vector<bf16> cancellation_ref, other(hO.size());
         auto poison = [&] { ctx.sycl_queue().memset(dO.data, 0xff, dO.nbytes()).wait_and_throw(); };
+        auto check_bits = [&](int seq, const char* path) {
+            ctx.copy_sync(other.data(), dO.data, dO.nbytes());
+            const bool same = std::memcmp(other.data(), hO.data(), dO.nbytes()) == 0;
+            if (!same) {
+                std::fprintf(stderr, "SDPA decode D=%d S=%d differs from static L0\n", c.D, seq);
+            }
+            check_true(same, path);
+        };
         for (int seq : c.lengths) {
             poison();
             record(seq).replay(true);
             ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
-            if (c.pattern == Pattern::TileCancellation) {
+            if (c.pattern == Pattern::LaneCancellation) {
+                // Equal scores, V[0]=1 and all other values zero. Both lengths are powers of two.
+                check_true(static_cast<float>(hO[0]) == 1.0f / seq, "SDPA changed float4 lane reduction");
+            } else if (c.pattern == Pattern::TileCancellation) {
                 // The last column is in a different output stripe.
                 check_true(static_cast<float>(hO.back()) > 0.0f &&
                            std::memcmp(&hO.front(), &hO.back(), sizeof(bf16)) == 0,
@@ -148,28 +170,17 @@ void test_a1_sdpa_decode(Context& ctx) {
                                 "generic SDPA cancellation differs across sequence lengths");
             }
 
-            if (generic) {
-                std::vector<bf16> other(hO.size());
-                auto check_bits = [&](const char* path) {
-                    ctx.copy_sync(other.data(), dO.data, dO.nbytes());
-                    const bool same = std::memcmp(other.data(), hO.data(), dO.nbytes()) == 0;
-                    if (!same) {
-                        std::fprintf(stderr, "SDPA decode D=%d S=%d differs from static L0\n", c.D, seq);
-                    }
-                    check_true(same, path);
-                };
-                poison();
-                sdpa_decode_bf16(ctx, dQ, dK, dV, dO, c.Hq, c.Hkv, seq, c.maxS);
-                ctx.sync_compute();
-                check_bits("generic SDPA eager");
+            poison();
+            sdpa_decode_bf16(ctx, dQ, dK, dV, dO, c.Hq, c.Hkv, seq, c.maxS);
+            ctx.sync_compute();
+            check_bits(seq, "SDPA eager");
 
-                GraphControl ctrl{};
-                ctrl.seq_len = seq;
-                dynamic.update_control(ctrl);
-                poison();
-                dynamic.replay(true);
-                check_bits("generic SDPA GraphControl");
-            }
+            GraphControl ctrl{};
+            ctrl.seq_len = seq;
+            dynamic.update_control(ctrl);
+            poison();
+            dynamic.replay(true);
+            check_bits(seq, "SDPA GraphControl");
 
             const double scale = 1.0 / std::sqrt(static_cast<double>(c.D));
             int errs = 0;
@@ -213,7 +224,7 @@ void test_a1_sdpa_decode(Context& ctx) {
             check_true(errs == 0, "sdpa_decode_bf16 0 errors");
         }
     }
-    std::printf("  [PASS] Test A1 (decode CPU reference + generic Eager/L0/GraphControl bit parity)\n");
+    std::printf("  [PASS] Test A1 (decode CPU reference + Eager/L0/GraphControl bit parity)\n");
 }
 
 // --- Test A2: bf16 Prefill SDPA (Causal + Bidi + GQA) ---

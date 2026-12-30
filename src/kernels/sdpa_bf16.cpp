@@ -882,6 +882,9 @@ struct SdpaDecodeOrder1Kernel {
     static constexpr int kLanes = 32;
     static constexpr int kPerLane = HeadDim / kLanes;
     static constexpr int kUnroll = (HeadDim == 256) ? 4 : 8;
+    // SIMD8 holds a block of scores without spilling the D=256 tail on DG2.
+    static constexpr int kSG = 8;
+    static_assert(kUnroll <= kSG && kLanes % kSG == 0 && 4 * kUnroll <= kLanes);
     static constexpr int kWG = kLanes * Split;
     static constexpr int kShareFloats = 2 * kUnroll * kLanes * Split;
     static constexpr int kPartStride = 2 + kPerLane;
@@ -897,8 +900,9 @@ struct SdpaDecodeOrder1Kernel {
     int kv_stride;
     float scale;
 
-    void operator()(sycl::nd_item<1> it) const {
+    [[sycl::reqd_sub_group_size(kSG)]] void operator()(sycl::nd_item<1> it) const {
         auto grp = it.get_group();
+        auto sg = it.get_sub_group();
         auto shares_ptr =
             sycl::ext::oneapi::group_local_memory_for_overwrite<float[kShareFloats]>(grp);
         auto parts_ptr =
@@ -906,7 +910,8 @@ struct SdpaDecodeOrder1Kernel {
         float* shares = &((*shares_ptr)[0]);
         float* parts = &((*parts_ptr)[0]);
 
-        const int lid = static_cast<int>(it.get_local_linear_id());
+        const int sg_lane = static_cast<int>(sg.get_local_linear_id());
+        const int lid = static_cast<int>(sg.get_group_linear_id()) * kSG + sg_lane;
         const int bh = static_cast<int>(it.get_group(0));
         const int slice = lid / kLanes;
         const int lane = lid % kLanes;
@@ -990,29 +995,31 @@ struct SdpaDecodeOrder1Kernel {
                 }
             }
 
-            // Cross-pass-safe SLM all-reduce (SDPA_REDUCE=1, immune to IGC SIMD narrowing bug).
+            // XOR the float4 column with the key to avoid a 128-byte stride
+            // between lanes reading the same column of consecutive rows.
             const int sbase = (slice * 2 + (blk & 1)) * kUnroll * kLanes;
 #pragma unroll
             for (int u = 0; u < kUnroll; ++u) {
-                shares[sbase + u * kLanes + lane] = dots[u] * scale;
+                shares[sbase + u * kLanes + (lane ^ (4 * u))] = dots[u] * scale;
             }
             sycl::group_barrier(grp);
 
-#pragma unroll
-            for (int u = 0; u < kUnroll; ++u) {
-                const float* row = &shares[sbase + u * kLanes];
+            // One producer per valid key in each subgroup. Read all 32
+            // partials in the original float4 order, including the final
+            // pairing. Every lane participates in every broadcast below.
+            float score = -INFINITY;
+            if (sg_lane < kUnroll && (AlignedSeq || base_key + sg_lane < static_cast<size_t>(seq_len))) {
+                const float* row = &shares[sbase + sg_lane * kLanes];
                 dot4 s4(0.0f);
 #pragma unroll
                 for (int j = 0; j < kLanes / 4; ++j) {
-                    s4 += (*reinterpret_cast<const dot4*>(row + 4 * j));
+                    s4 += *reinterpret_cast<const dot4*>(row + 4 * (j ^ sg_lane));
                 }
-                float dval = (s4.x() + s4.y()) + (s4.z() + s4.w());
-                if constexpr (!AlignedSeq) {
-                    if (base_key + u >= static_cast<size_t>(seq_len)) {
-                        dval = -INFINITY;
-                    }
-                }
-                dots[u] = dval;
+                score = (s4.x() + s4.y()) + (s4.z() + s4.w());
+            }
+#pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                dots[u] = sycl::group_broadcast(sg, score, u);
             }
 
             float block_max = dots[0];
@@ -1084,6 +1091,7 @@ struct SdpaDecodeOrder1Kernel {
 
 template <int HeadDim, int Split>
 struct SdpaDecodeOrder1CtrlKernel {
+    static constexpr int kSG = SdpaDecodeOrder1Kernel<HeadDim, Split, false>::kSG;
     static constexpr int kWG = SdpaDecodeOrder1Kernel<HeadDim, Split, false>::kWG;
     const bf16* Q;
     const bf16* K;
@@ -1095,7 +1103,7 @@ struct SdpaDecodeOrder1CtrlKernel {
     int kv_stride;
     float scale;
 
-    void operator()(sycl::nd_item<1> it) const {
+    [[sycl::reqd_sub_group_size(kSG)]] void operator()(sycl::nd_item<1> it) const {
         SdpaDecodeOrder1Kernel<HeadDim, Split, false>{
             Q, K, V, O, num_heads, num_kv_heads, ctrl->seq_len, kv_stride, scale}(it);
     }
