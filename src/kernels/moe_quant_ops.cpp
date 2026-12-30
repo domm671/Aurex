@@ -6471,13 +6471,14 @@ struct EsimdGdnChunkScanXmxKernel {
             }
             const float dec = prod;
 
-            esimd_simd<float, 16> tail_rat(1.0f);
-            {
-                float r = 1.0f;
-                for (int t = n - 1; t >= 0; --t) {
-                    tail_rat[t] = r;
-                    r *= float(av[t]);
-                }
+            // Padded decay factors are 1. The inclusive prefix and this
+            // exclusive suffix visit valid entries in their original order.
+            esimd_simd<float, kT> tail_rat;
+            float suffix = 1.0f;
+#pragma unroll
+            for (int t = kT - 1; t >= 0; --t) {
+                tail_rat[t] = suffix;
+                suffix *= float(av[t]);
             }
 
             // Build BF16 K^T [128][16] in SLM (thread tid owns 8 rows: tid*8..tid*8+7)
@@ -6507,8 +6508,12 @@ struct EsimdGdnChunkScanXmxKernel {
                     esimd_simd<float, 32> ki2 = esimd::slm_block_load<float, 32>(kKtOff + (tid * kD + 64) * 4);
                     esimd_simd<float, 32> ki3 = esimd::slm_block_load<float, 32>(kKtOff + (tid * kD + 96) * 4);
                     const float bi = float(bv[tid]);
-                    float ratio = 1.0f;
-                    for (int j = tid; j >= 0; --j) {
+                    // On the diagonal K_j is already in registers. The
+                    // strictly lower triangular solve never uses K_i dot K_i.
+                    const esimd_simd<float, 32> diagonal = qi0 * ki0 + qi1 * ki1 + qi2 * ki2 + qi3 * ki3;
+                    qk_row[tid] = esimd::reduce<float>(diagonal, std::plus<>{});
+                    float ratio = float(av[tid]);
+                    for (int j = tid - 1; j >= 0; --j) {
                         esimd_simd<float, 32> kj0 = esimd::slm_block_load<float, 32>(kKtOff + (j * kD + 0) * 4);
                         esimd_simd<float, 32> kj1 = esimd::slm_block_load<float, 32>(kKtOff + (j * kD + 32) * 4);
                         esimd_simd<float, 32> kj2 = esimd::slm_block_load<float, 32>(kKtOff + (j * kD + 64) * 4);
@@ -6517,7 +6522,7 @@ struct EsimdGdnChunkScanXmxKernel {
                         esimd_simd<float, 32> qks = qi0 * kj0 + qi1 * kj1 + qi2 * kj2 + qi3 * kj3;
                         const float kk = esimd::reduce<float>(kks, std::plus<>{});
                         const float qk = esimd::reduce<float>(qks, std::plus<>{});
-                        if (j < tid) l_row[j] = bi * ratio * kk;
+                        l_row[j] = bi * ratio * kk;
                         qk_row[j] = ratio * qk;
                         ratio *= float(av[j]);
                     }

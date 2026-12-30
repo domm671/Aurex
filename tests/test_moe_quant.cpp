@@ -4166,9 +4166,10 @@ void test_sdpa_prefill_qsa_d256(Context& ctx) {
     run_case(13, 16, 4, 128, 30, 6, true,  false, true);
     std::printf("  [PASS] ESIMD XMX dpas<8,GTile> QSA Sparse Prefill SDPA (all 7 cases)\n");
 
-    // Also test gdn_chunk_scan_xmx_f32 vs exact FP32 gdn_chunk_scan_f32
-    {
-        constexpr int heads = 4, count = 41, D = 128, P = 386;
+    // Compare XMX with the FP32 scan on both sides of the 16-token tile
+    // boundary. Vary the decay factors to exercise the exclusive suffix.
+    for (int count : {1, 15, 16, 17, 41}) {
+        constexpr int heads = 4, D = 128, P = 386;
         std::vector<float> hPrep(size_t(count) * heads * P), hState0(size_t(heads) * D * D);
         fill_f32(hPrep, 5501, -0.3f, 0.3f);
         fill_f32(hState0, 5502, -0.2f, 0.2f);
@@ -4182,7 +4183,7 @@ void test_sdpa_prefill_qsa_d256(Context& ctx) {
                 kn = 1.0f / std::sqrt(kn + 1e-6f);
                 for (int d = 0; d < D; ++d) { r[d] *= qn; r[D + d] *= kn; }
                 r[3 * D + 0] = 0.25f;
-                r[3 * D + 1] = 0.92f;
+                r[3 * D + 1] = (count == 41) ? 0.92f : 0.86f + 0.01f * float((t + h) % 14);
             }
         }
         DeviceArena arena(ctx, 16 * 1024 * 1024);
