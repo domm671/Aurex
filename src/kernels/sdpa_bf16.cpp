@@ -1022,11 +1022,17 @@ struct SdpaDecodeOrder1Kernel {
             if (AlignedSeq || block_max > -INFINITY) {
                 const float m_new = sycl::fmax(m, block_max);
                 const float alpha = sycl::exp(m - m_new);
+                // A full SIMD8 of producers can evaluate distinct weights
+                // together. For four keys the extra broadcasts hurt short
+                // sequences on DG2, so keep the uniform exponentials.
+                constexpr bool parallel_weights = kUnroll == kSG;
+                const float weight = parallel_weights ? sycl::exp(score - m_new) : 0.0f;
                 l *= alpha;
                 acc *= alpha;
 #pragma unroll
                 for (int u = 0; u < kUnroll; ++u) {
-                    const float p = sycl::exp(dots[u] - m_new);
+                    const float p = parallel_weights ? sycl::group_broadcast(sg, weight, u)
+                                                     : sycl::exp(dots[u] - m_new);
                     l += p;
                     acc += vA[u].template convert<float>() * p;
                 }
