@@ -1102,17 +1102,15 @@ struct SdpaDecodeOrder1CtrlKernel {
 };
 
 // Only generic decode needs this cache. Specialised heads already reuse QK.
-constexpr int kGenericDecodeMaxScores = 2048;
+constexpr int kGenericDecodeTile = 2048;
 
 template <typename Launch>
 auto dispatch_generic_decode(int seq_len, Launch launch) {
     if (seq_len <= 256) return launch.template operator()<256>();
     if (seq_len <= 1024) return launch.template operator()<1024>();
-    if (seq_len <= kGenericDecodeMaxScores) return launch.template operator()<kGenericDecodeMaxScores>();
-    return launch.template operator()<0>();
+    return launch.template operator()<kGenericDecodeTile>();
 }
 
-// A zero capacity keeps the original three passes for long contexts.
 template <int ScoreCapacity>
 struct SdpaDecodeGenericKernel {
     const bf16* Q;
@@ -1131,6 +1129,7 @@ struct SdpaDecodeGenericKernel {
         auto sg = it.get_sub_group();
         // Keep the 16 subgroup reduction slots separate from the per-key scores.
         constexpr int kScoreBase = 16;
+        constexpr bool kCanTile = ScoreCapacity == kGenericDecodeTile;
         auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[kScoreBase + ScoreCapacity]>(grp);
         const int bh = static_cast<int>(it.get_group(0));
         const int lid = static_cast<int>(it.get_local_id(0));
@@ -1149,18 +1148,19 @@ struct SdpaDecodeGenericKernel {
         auto dot_at = [&](int t) {
             const bf16* kt = kp + static_cast<size_t>(t) * head_dim;
             float dot = 0.0f;
+#pragma unroll 4
             for (int d = 0; d < head_dim; ++d) {
                 dot += static_cast<float>(qp[d]) * static_cast<float>(kt[d]);
             }
             return dot;
         };
 
-        // Keep the raw FP32 dot: storing dot * scale would round before the
-        // potentially fused multiply-subtract in the exponential argument.
+        // Cache only the first tile of raw dots. Scaling them before storing
+        // would round before the fused multiply-subtract in the exponential.
         float lmax = -INFINITY;
         for (int t = lid; t < seq_len; t += kWG) {
             const float dot = dot_at(t);
-            if constexpr (ScoreCapacity > 0) (*smem)[kScoreBase + t] = dot;
+            if (!kCanTile || t < ScoreCapacity) (*smem)[kScoreBase + t] = dot;
             lmax = sycl::fmax(lmax, dot * scale);
         }
         float sg_max = sycl::reduce_over_group(sg, lmax, sycl::maximum<float>{});
@@ -1174,10 +1174,11 @@ struct SdpaDecodeGenericKernel {
         const float max_logit = (*smem)[0];
         sycl::group_barrier(grp);
 
-        // Preserve both reduction trees and the original order within each lane.
+        // A single global denominator preserves the lane order and reduction
+        // tree. Recompute only the keys that did not fit in the first tile.
         float lsum = 0.0f;
         for (int t = lid; t < seq_len; t += kWG) {
-            const float dot = ScoreCapacity > 0 ? (*smem)[kScoreBase + t] : dot_at(t);
+            const float dot = (!kCanTile || t < ScoreCapacity) ? (*smem)[kScoreBase + t] : dot_at(t);
             lsum += sycl::exp(dot * scale - max_logit);
         }
         float sg_sum = sycl::reduce_over_group(sg, lsum, sycl::plus<float>{});
@@ -1192,7 +1193,7 @@ struct SdpaDecodeGenericKernel {
 
         // DG2 lowers the key-parallel dot above to mixed BF16/FP32 MAD,
         // but the original output loop uses a subgroup-uniform FP32 MAD.
-        // These can round differently. Compute the latter once per key,
+        // These can round differently. Share the latter within each output stripe,
         // retaining the original accumulation order even when unrolled.
         auto probability_at = [&](int t) {
             const bf16* kt = kp + static_cast<size_t>(t) * head_dim;
@@ -1204,24 +1205,56 @@ struct SdpaDecodeGenericKernel {
             return sycl::exp(dot * scale - max_logit) * inv_sum;
         };
 
-        if constexpr (ScoreCapacity > 0) {
-            // The sum reduction has finished reading the raw dots. Reuse
-            // these slots for probabilities, with one writer per subgroup.
-            for (int t = sg_id; t < seq_len; t += 16) {
-                const float p = probability_at(t);
-                if (lane == 0) (*smem)[kScoreBase + t] = p;
+        // The sum reduction has finished reading the raw dots. Reuse the
+        // slots for probabilities, with one writer per subgroup.
+        auto fill_tile = [&](int start, int count) {
+            for (int i = sg_id; i < count; i += 16) {
+                const float p = probability_at(start + i);
+                if (lane == 0) (*smem)[kScoreBase + i] = p;
             }
             sycl::group_barrier(grp);
+        };
+        auto accumulate_tile = [&](int start, int count, int d, float acc) {
+            for (int i = 0; i < count; ++i) {
+                const float p = (*smem)[kScoreBase + i];
+                acc += p * static_cast<float>(vp[static_cast<size_t>(start + i) * head_dim + d]);
+            }
+            return acc;
+        };
+
+        if constexpr (!kCanTile) {
+            fill_tile(0, seq_len);
+            for (int d = lid; d < head_dim; d += kWG) {
+                op[d] = bf16(accumulate_tile(0, seq_len, d, 0.0f));
+            }
+            return;
         }
 
-        // Third pass: each work-item accumulates output dims d = lid, lid+kWG, ...
-        for (int d = lid; d < head_dim; d += kWG) {
-            float acc = 0.0f;
-            for (int t = 0; t < seq_len; ++t) {
-                const float p = ScoreCapacity > 0 ? (*smem)[kScoreBase + t] : probability_at(t);
-                acc += p * static_cast<float>(vp[static_cast<size_t>(t) * head_dim + d]);
+        // Carry the FP32 sums across tiles, never rounding or merging partial
+        // outputs. Multiple columns per lane let wider heads share each tile.
+        constexpr int kColsPerLane = 4;
+        for (int col = 0; col < head_dim; col += kColsPerLane * kWG) {
+            float acc[kColsPerLane] = {};
+            for (int start = 0; start < seq_len;) {
+                const int count = sycl::min(ScoreCapacity, seq_len - start);
+                // A single tile remains valid across column stripes. Before
+                // replacing it, wait for all readers, including column tails.
+                if (col == 0 || seq_len > ScoreCapacity) {
+                    if (start != 0 || col != 0) sycl::group_barrier(grp);
+                    fill_tile(start, count);
+                }
+#pragma unroll
+                for (int j = 0; j < kColsPerLane; ++j) {
+                    const int d = col + j * kWG + lid;
+                    if (d < head_dim) acc[j] = accumulate_tile(start, count, d, acc[j]);
+                }
+                start += count;
             }
-            op[d] = bf16(acc);
+#pragma unroll
+            for (int j = 0; j < kColsPerLane; ++j) {
+                const int d = col + j * kWG + lid;
+                if (d < head_dim) op[d] = bf16(acc[j]);
+            }
         }
     }
 };
@@ -2189,9 +2222,9 @@ std::string append_sdpa_decode_bf16_l0(Context& ctx, ze_command_list_handle_t cm
     const bf16* kp = K_cache.ptr<bf16>();
     const bf16* vp = V_cache.ptr<bf16>();
     bf16* op = Out.ptr<bf16>();
-    std::string key = "sdpa_decode_generic";
+    std::string key;
     ze_kernel_handle_t zk = dispatch_generic_decode(seq_len, [&]<int Cap>() {
-        if constexpr (Cap > 0) key += "_" + std::to_string(Cap);
+        key = "sdpa_decode_generic_" + std::to_string(Cap);
         return ctx.kernel_registry().get_or_load<SdpaDecodeGenericKernel<Cap>>(ctx, key, 10).ze_kernel;
     });
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "sdpa_g arg0");
@@ -2225,15 +2258,8 @@ struct SdpaDecodeGenericCtrlKernel {
     float scale;
 
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
-        // A single recorded list can replay on either side of the cache limit.
-        const int len = ctrl->seq_len;
-        if (len <= kGenericDecodeMaxScores) {
-            SdpaDecodeGenericKernel<kGenericDecodeMaxScores>{
-                Q, K, V, O, num_heads, num_kv_heads, head_dim, len, kv_stride, scale}(it);
-        } else {
-            SdpaDecodeGenericKernel<0>{
-                Q, K, V, O, num_heads, num_kv_heads, head_dim, len, kv_stride, scale}(it);
-        }
+        SdpaDecodeGenericKernel<kGenericDecodeTile>{
+            Q, K, V, O, num_heads, num_kv_heads, head_dim, ctrl->seq_len, kv_stride, scale}(it);
     }
 };
 

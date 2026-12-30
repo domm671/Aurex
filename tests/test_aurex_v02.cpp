@@ -44,10 +44,11 @@ void test_a1_sdpa_decode(Context& ctx) {
     std::printf("[Test A1] bf16 Decode SDPA (SDPA_ORDER=1, GQA, specialized + generic, aligned + odd)...\n");
     DeviceArena arena(ctx, 64 * 1024 * 1024);
 
+    enum class Pattern { Random, DotCancellation, TileCancellation };
     struct Cfg {
         int B, Hq, Hkv, maxS, D;
         std::vector<int> lengths;
-        bool cancellation = false;
+        Pattern pattern = Pattern::Random;
     };
     const Cfg cfgs[] = {
         {2, 16, 8, 512, 128, {512}},  // Aligned ORDER=1 fast path, GQA 2:1
@@ -58,8 +59,12 @@ void test_a1_sdpa_decode(Context& ctx) {
         {1, 2, 1, 269, 257, {257}},   // More output dimensions than work-items
         {1, 6, 2, 1024, 96, {1024}},
         {1, 4, 2, 1031, 80, {1025}},
-        {1, 4, 2, 2053, 48, {2048, 2049, 2048}},  // One control graph across the cache limit
-        {1, 1, 1, 2049, 48, {2049, 2, 257, 1025, 2048}, true},
+        {1, 4, 2, 2053, 48, {2048, 2049, 2048}},
+        // Replay one control graph across full tiles, one-key tails and a short sequence.
+        {1, 2, 1, 8211, 47, {4095, 4096, 4097, 8191, 8192, 8193, 31, 8211}},
+        {1, 1, 1, 4111, 257, {4097}},  // The last key contributes to output dimension 256.
+        {1, 1, 1, 8201, 48, {2, 257, 1025, 2048, 2049, 8201}, Pattern::DotCancellation},
+        {1, 1, 1, 2053, 1025, {2050}, Pattern::TileCancellation},
     };
 
     for (const auto& c : cfgs) {
@@ -71,7 +76,15 @@ void test_a1_sdpa_decode(Context& ctx) {
         fill_bf16(hK, 202 + c.lengths.front());
         fill_bf16(hV, 303 + c.Hq);
         const bool generic = c.D != 64 && c.D != 128 && c.D != 256;
-        if (c.cancellation) {
+        if (c.pattern == Pattern::TileCancellation) {
+            // Uniform probabilities. In key order, +1 and -1 cancel before
+            // the tiny term is added. A separately summed tail loses that term.
+            std::fill(hQ.begin(), hQ.end(), bf16(0.0f));
+            std::fill(hV.begin(), hV.end(), bf16(0.0f));
+            hV[0] = bf16(1.0f);
+            hV[2048 * c.D] = bf16(-1.0f);
+            hV[2049 * c.D] = hV[2049 * c.D + c.D - 1] = bf16(0x1p-30f);
+        } else if (c.pattern == Pattern::DotCancellation) {
             // The middle term is 3/4 ULP at 64. Cancellation makes the
             // difference between mixed and FP32 MAD visible after BF16 rounding.
             // Keys after the first two have exactly zero FP32 softmax weight.
@@ -114,16 +127,24 @@ void test_a1_sdpa_decode(Context& ctx) {
         };
         ExecutableGraph dynamic;
         if (generic) dynamic = record(0);
-        std::vector<bf16> uncached;
+        std::vector<bf16> cancellation_ref;
         auto poison = [&] { ctx.sycl_queue().memset(dO.data, 0xff, dO.nbytes()).wait_and_throw(); };
         for (int seq : c.lengths) {
             poison();
             record(seq).replay(true);
             ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
-            if (c.cancellation) {
-                if (seq == c.maxS) uncached = hO;
-                else check_true(std::memcmp(hO.data(), uncached.data(), dO.nbytes()) == 0,
-                                "generic SDPA cached vs three-pass cancellation");
+            if (c.pattern == Pattern::TileCancellation) {
+                // The last column is in a different output stripe.
+                check_true(static_cast<float>(hO.back()) > 0.0f &&
+                           std::memcmp(&hO.front(), &hO.back(), sizeof(bf16)) == 0,
+                           "generic SDPA changed the order of accumulation across tiles");
+            } else if (c.pattern == Pattern::DotCancellation) {
+                // FP32 rounds 64 + 3/4 ULP up before subtracting 64. Thus p0 > p1,
+                // even if a mixed-precision score used for normalization rounds to zero.
+                check_true(static_cast<float>(hO[0]) > 0.0f, "generic SDPA lost FP32 cancellation signal");
+                if (cancellation_ref.empty()) cancellation_ref = hO;
+                else check_true(std::memcmp(hO.data(), cancellation_ref.data(), dO.nbytes()) == 0,
+                                "generic SDPA cancellation differs across sequence lengths");
             }
 
             if (generic) {
