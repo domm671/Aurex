@@ -429,6 +429,8 @@ void test_a2b_sdpa_gqa_splitk(Context& ctx) {
     };
     const Case cases[] = {
         {1,  32, 2,    5,  128,    0, false, "seq1_sp5_full_nogate"},
+        {1,  32, 2, 1023, 1040,    0, false, "seq1_64_active_splits"},
+        {1,  32, 2, 1024, 1040,    0, false, "seq1_33_active_splits"},
         {1,  32, 2, 2047, 2064,    0,  true, "seq1_sp2047_full_gate"},
         {4,  32, 2, 4096, 4128,    0,  true, "seq4_sp4096_full_gate"},
         {8,  32, 2,  600,  288,  256,  true, "seq8_sp600_sw256_gate"},
@@ -529,7 +531,9 @@ void test_a2b_sdpa_gqa_splitk(Context& ctx) {
         check_true(errs == 0, (std::string("splitk eager ") + c.name + " 0 errors").c_str());
     }
 
-    // Native L0 d_start_pos indirect replay test (record once, replay at 3, 300, 2500)
+    // Reuse one L0 graph and scratch buffer. At Q=4, 512 -> 513 keys
+    // changes the number of active splits from 32 to 17. Returning to
+    // seven keys must discard all previous partials except the first.
     {
         arena.reset();
         constexpr int seq_q = 4, Hq = 32, Hkv = 2, kv_stride = 3072;
@@ -565,7 +569,8 @@ void test_a2b_sdpa_gqa_splitk(Context& ctx) {
                           },
                           "sdpa_splitk_ctrl");
         ExecutableGraph g = gb.compile(true);
-        for (int sp : {3, 300, 2500}) {
+        std::vector<bf16> first_short;
+        for (int sp : {3, 300, 508, 509, 2500, 3}) {
             ctx.copy_sync(d_pos, &sp, sizeof(int32_t));
             g.replay(true);
             ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
@@ -573,7 +578,10 @@ void test_a2b_sdpa_gqa_splitk(Context& ctx) {
             const int errs = verify_cpu(hQ, hK, hV, hG, hO, seq_q, Hq, Hkv, sp, kv_stride, 0, true, max_err);
             std::printf("  [Check] l0_ctrl_sp%d errs=%d max_err=%.4e\n", sp, errs, max_err);
             check_true(errs == 0, "splitk L0 d_start_pos replay 0 errors");
+            if (first_short.empty()) first_short = hO;
         }
+        check_true(std::memcmp(first_short.data(), hO.data(), dO.nbytes()) == 0,
+                   "splitk short replay is bit-identical after reusing partials");
     }
 
     // 16K single-layer microbench (seq=4, Hq=32, Hkv=2, start_pos=16384, kv_stride=16400)
