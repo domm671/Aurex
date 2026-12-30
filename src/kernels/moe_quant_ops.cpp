@@ -5998,10 +5998,14 @@ struct EsimdSdpaPrefillQsaD256Kernel {
     static constexpr int kDSlice = 64; // kD / kWg
     static constexpr int kAccElems = GTile * 8;
     static constexpr int kAElems = GTile * 16;
-    // Double-buffered SLM: 2 banks * 4 threads * 2 halves * (GTile * 8) floats
+    // The four D64 slices compute separate dots, but need the same probabilities.
+    // A thread owns one (G4) or two (G8) adjacent query heads for the reduction.
+    static constexpr int kOwnedHeads = GTile / kWg;
+    static constexpr int kScoreElems = kOwnedHeads * 8;
     static constexpr int kThreadFloats = 2 * kAccElems;
-    static constexpr int kBankBytes = kWg * kThreadFloats * 4;
-    static constexpr int kSlmBytes = 2 * kBankBytes;
+    static constexpr int kProbOff = kWg * kThreadFloats * sizeof(float);
+    static constexpr int kMetaOff = kProbOff + kAElems * sizeof(bf16);
+    static constexpr int kSlmBytes = kMetaOff + kWg * 4 * sizeof(float);
 
     const bf16* Q;
     const void* K;
@@ -6078,8 +6082,8 @@ struct EsimdSdpaPrefillQsaD256Kernel {
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) O_acc[nt] = 0.0f;
 
-        esimd_simd<float, GTile> running_max(-1e30f);
-        esimd_simd<float, GTile> running_sum(0.0f);
+        esimd_simd<float, kOwnedHeads> running_max(-1e30f);
+        esimd_simd<float, kOwnedHeads> running_sum(0.0f);
 
         const int32_t* my_blocks = active_blocks + static_cast<size_t>(row) * active_blocks_stride;
         const size_t kv_head_tok_base = static_cast<size_t>(kv_head) * max_seq_len;
@@ -6120,7 +6124,6 @@ struct EsimdSdpaPrefillQsaD256Kernel {
         };
 
         const esimd_simd<int, 16> iota16(0, 1);
-        int parity = 0;
 
         for (int t0 = 0; t0 < total_toks; t0 += 16) {
             const int valid_n = (total_toks - t0) < 16 ? (total_toks - t0) : 16;
@@ -6150,8 +6153,6 @@ struct EsimdSdpaPrefillQsaD256Kernel {
                     }
                 }
             }
-
-            const int bank_off = parity * kBankBytes;
 
             // Phase 1: Q * K^T for tokens [0..7] and [8..15] via XMX dpas<8, GTile>
 #pragma unroll
@@ -6188,31 +6189,33 @@ struct EsimdSdpaPrefillQsaD256Kernel {
                     s_part = esimd::xmx::dpas<8, GTile, float>(s_part, B_bf, Q_reg[ks]);
                 }
                 esimd::slm_block_store<float, kAccElems>(
-                    static_cast<uint32_t>(bank_off + (tid * kThreadFloats + th * kAccElems) * 4),
+                    static_cast<uint32_t>((tid * kThreadFloats + th * kAccElems) * 4),
                     s_part);
             }
 
-            // Single WG barrier per 16 tokens (double-buffered SLM)
+            // Publish all four score slices and finish reads of the previous probabilities.
             esimd::barrier();
 
-            const uint32_t s_stride_bytes = static_cast<uint32_t>(kThreadFloats * 4);
-            const uint32_t h1_off_bytes = static_cast<uint32_t>(kAccElems * 4);
-            esimd_simd<float, kAccElems> s0 =
-                esimd::slm_block_load<float, kAccElems>(bank_off + 0 * s_stride_bytes) +
-                esimd::slm_block_load<float, kAccElems>(bank_off + 1 * s_stride_bytes) +
-                esimd::slm_block_load<float, kAccElems>(bank_off + 2 * s_stride_bytes) +
-                esimd::slm_block_load<float, kAccElems>(bank_off + 3 * s_stride_bytes);
-            esimd_simd<float, kAccElems> s1 =
-                esimd::slm_block_load<float, kAccElems>(bank_off + 0 * s_stride_bytes + h1_off_bytes) +
-                esimd::slm_block_load<float, kAccElems>(bank_off + 1 * s_stride_bytes + h1_off_bytes) +
-                esimd::slm_block_load<float, kAccElems>(bank_off + 2 * s_stride_bytes + h1_off_bytes) +
-                esimd::slm_block_load<float, kAccElems>(bank_off + 3 * s_stride_bytes + h1_off_bytes);
+            // Keep the original left-to-right FP32 sum and the two 8-token halves.
+            constexpr uint32_t stride = kThreadFloats * sizeof(float);
+            const uint32_t lo = tid * kScoreElems * sizeof(float);
+            const uint32_t hi = lo + kAccElems * sizeof(float);
+            esimd_simd<float, kScoreElems> s0 =
+                esimd::slm_block_load<float, kScoreElems>(lo) +
+                esimd::slm_block_load<float, kScoreElems>(lo + stride) +
+                esimd::slm_block_load<float, kScoreElems>(lo + 2 * stride) +
+                esimd::slm_block_load<float, kScoreElems>(lo + 3 * stride);
+            esimd_simd<float, kScoreElems> s1 =
+                esimd::slm_block_load<float, kScoreElems>(hi) +
+                esimd::slm_block_load<float, kScoreElems>(hi + stride) +
+                esimd::slm_block_load<float, kScoreElems>(hi + 2 * stride) +
+                esimd::slm_block_load<float, kScoreElems>(hi + 3 * stride);
 
-            // Phase 2: Online Softmax across 16 tokens -> P_a [GTile, 16] BF16
-            esimd_simd<bf16, kAElems> P_a;
+            esimd_simd<bf16, kOwnedHeads * 16> probabilities;
+            esimd_simd<float, 4> meta(0.0f);
             const esimd::simd_mask<16> invalid_mask = (iota16 >= valid_n);
 #pragma unroll
-            for (int q = 0; q < GTile; ++q) {
+            for (int q = 0; q < kOwnedHeads; ++q) {
                 esimd_simd<float, 16> sc;
                 sc.template select<8, 1>(0) = s0.template select<8, 1>(q * 8) * scale;
                 sc.template select<8, 1>(8) = s1.template select<8, 1>(q * 8) * scale;
@@ -6231,7 +6234,21 @@ struct EsimdSdpaPrefillQsaD256Kernel {
                 }
                 running_sum[q] = float(running_sum[q]) * rescale + esimd::reduce<float>(pf, std::plus<>{});
                 running_max[q] = new_max;
-                P_a.template select<16, 1>(q * 16) = esimd::convert<bf16>(pf);
+                probabilities.template select<16, 1>(q * 16) = esimd::convert<bf16>(pf);
+                meta[2 * q] = rescale;
+                meta[2 * q + 1] = float(running_sum[q]);
+            }
+            esimd::slm_block_store<bf16, kOwnedHeads * 16>(
+                kProbOff + tid * kOwnedHeads * 16 * sizeof(bf16), probabilities);
+            esimd::slm_block_store<float, 4>(kMetaOff + tid * 16, meta);
+
+            // Publish probabilities. The next tile can now overwrite the dot products.
+            esimd::barrier();
+            const esimd_simd<bf16, kAElems> P_a = esimd::slm_block_load<bf16, kAElems>(kProbOff);
+            const esimd_simd<float, 16> scales = esimd::slm_block_load<float, 16>(kMetaOff);
+#pragma unroll
+            for (int q = 0; q < GTile; ++q) {
+                const float rescale = scales[(q / kOwnedHeads) * 4 + (q % kOwnedHeads) * 2];
 #pragma unroll
                 for (int nt = 0; nt < 8; ++nt) {
                     O_acc[nt].template select<8, 1>(q * 8) *= rescale;
@@ -6254,14 +6271,16 @@ struct EsimdSdpaPrefillQsaD256Kernel {
             for (int nt = 0; nt < 8; ++nt) {
                 O_acc[nt] = esimd::xmx::dpas<8, GTile, float>(O_acc[nt], B_v[nt], P_a);
             }
-
-            parity ^= 1;
         }
+
+        // The last metadata vector contains the final FP32 denominator per head.
+        esimd_simd<float, 16> sums(0.0f);
+        if (total_toks > 0) sums = esimd::slm_block_load<float, 16>(kMetaOff);
 
         // Write normalized (+ optional sigmoid-gated) BF16 output
 #pragma unroll
         for (int q = 0; q < GTile; ++q) {
-            const float rsum = float(running_sum[q]);
+            const float rsum = sums[(q / kOwnedHeads) * 4 + (q % kOwnedHeads) * 2 + 1];
             const float inv_sum = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
             esimd_simd<bf16, 64> out_bf;
 #pragma unroll
@@ -6318,7 +6337,11 @@ void sdpa_prefill_qsa_d256_bf16(
     if (kv_int8 && (!k_scale || !v_scale)) {
         throw AurexException("sdpa_prefill_qsa_d256_bf16 I8 KV requires k_scale and v_scale");
     }
-    const bool use_g8 = ((heads_per_kv % 8) == 0);
+    // Small INT8 prompts benefit from twice as many independent groups.
+    // For longer spans G8 amortizes the KV conversion across more heads.
+    const bool short_int8 = kv_int8 && heads_per_kv == 8 &&
+                            start_pos >= 0 && count <= 64 && start_pos <= 64 - count;
+    const bool use_g8 = ((heads_per_kv % 8) == 0) && !short_int8;
     const bool has_gate = (gate_z != nullptr);
 
     auto launch = [&]<bool I8, bool HG, int GT>() {

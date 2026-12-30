@@ -4072,9 +4072,12 @@ void test_sdpa_prefill_qsa_d256(Context& ctx) {
     run_case(17, 16, 2, 128, 0,  8, false, true,  false);
     run_case(15, 16, 2, 128, 40, 8, false, false, true);
     run_case(17, 16, 2, 128, 35, 8, true,  true,  true);
+    // Last short INT8 G4 tile and first G8 tile for eight queries per KV head.
+    run_case(64, 16, 2, 128, 0, 16, true, true, false);
+    run_case(65, 16, 2, 128, 0, 16, true, true, false);
     run_case(13, 16, 4, 128, 30, 6, false, true,  false);
     run_case(13, 16, 4, 128, 30, 6, true,  false, true);
-    std::printf("  [PASS] ESIMD XMX dpas<8,GTile> QSA Sparse Prefill SDPA (all 5 variants)\n");
+    std::printf("  [PASS] ESIMD XMX dpas<8,GTile> QSA Sparse Prefill SDPA (all 7 cases)\n");
 
     // Also test gdn_chunk_scan_xmx_f32 vs exact FP32 gdn_chunk_scan_f32
     {
