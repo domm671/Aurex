@@ -60,6 +60,7 @@ void test_a1_sdpa_decode(Context& ctx) {
         {1, 6, 2, 1024, 96, {1024}},
         {1, 4, 2, 1031, 80, {1025}},
         {1, 4, 2, 2053, 48, {2048, 2049, 2048}},
+        {1, 4, 1, 8208, 32, {256, 257, 1024, 1025, 2047, 2048, 2049, 4096, 4097, 8192, 8193, 32}},
         // Replay one control graph across full tiles, one-key tails and a short sequence.
         {1, 2, 1, 8211, 47, {4095, 4096, 4097, 8191, 8192, 8193, 31, 8211}},
         {1, 1, 1, 4111, 257, {4097}},  // The last key contributes to output dimension 256.
