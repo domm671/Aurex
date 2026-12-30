@@ -7019,12 +7019,20 @@ struct EsimdQsaSelectTopKBlocksFastKernel {
 
         // Step 2: Fast Path (total_cand <= 4096): 2 coalesced scans -> strict ascending SLM compaction!
         if (total_cand <= kSlmCap) {
+            // A 256K context fits 32 packets of 32 scores per thread.
+            // Walk nonempty packets in ascending ID order. Wider contexts
+            // keep the original full scan, as does the partial packet.
+            uint32_t packets = 0u;
+            uint32_t packet_bit = 1u;
             int my_cand = 0;
             int b = b_start;
             for (; b + 32 <= b_end; b += 32) {
                 esimd_simd<float, 32> sv = esimd::block_load<float, 32>(sc + b);
                 esimd_simd<uint32_t, 32> ord = qsa_score_to_ord32_v32(sv);
-                my_cand += static_cast<int>(esimd::cbit(esimd::pack_mask(ord >= ord_min)));
+                const uint32_t candidates = esimd::pack_mask(ord >= ord_min);
+                my_cand += static_cast<int>(esimd::cbit(candidates));
+                packets |= candidates ? packet_bit : 0u;
+                packet_bit <<= 1;
             }
             for (; b < b_end; ++b) {
                 if (qsa_score_to_ord32_scalar(sc[b]) >= ord_min) ++my_cand;
@@ -7050,6 +7058,12 @@ struct EsimdQsaSelectTopKBlocksFastKernel {
                 if (count_eq == block_topk - count_gt) {
                     b = b_start;
                     for (; b + 32 <= b_end; b += 32) {
+                        if (per <= 1024) {
+                            if (!packets) { b = b_end & ~31; break; }
+                            const int packet = static_cast<int>(esimd::cbit((packets & (0u - packets)) - 1u));
+                            packets &= packets - 1u;
+                            b = b_start + packet * 32;
+                        }
                         esimd_simd<float, 32> sv = esimd::block_load<float, 32>(sc + b);
                         esimd_simd<uint32_t, 32> ord = qsa_score_to_ord32_v32(sv);
                         uint32_t m = esimd::pack_mask(ord >= ord_min);
@@ -7065,6 +7079,12 @@ struct EsimdQsaSelectTopKBlocksFastKernel {
                 } else {
                     b = b_start;
                     for (; b + 32 <= b_end; b += 32) {
+                        if (per <= 1024) {
+                            if (!packets) { b = b_end & ~31; break; }
+                            const int packet = static_cast<int>(esimd::cbit((packets & (0u - packets)) - 1u));
+                            packets &= packets - 1u;
+                            b = b_start + packet * 32;
+                        }
                         esimd_simd<float, 32> sv = esimd::block_load<float, 32>(sc + b);
                         esimd_simd<uint32_t, 32> ord = qsa_score_to_ord32_v32(sv);
                         uint32_t m = esimd::pack_mask(ord >= ord_min);

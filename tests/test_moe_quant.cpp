@@ -3792,6 +3792,61 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             std::printf("  [PASS] qsa_score_and_select_blocks_ctrl_l0 (650->512 sparse radix, rows=2, exact match, 0 errors)\n");
         }
 
+        // QSA: empty 32-score packets, a tied threshold just below 1.125,
+        // and winners on both sides of the 16-bit block-ID boundary.
+        {
+            arena.rewind(0);
+            constexpr int rows = 4, stride = 65600, top = 512;
+            std::vector<bf16> q(rows * 512, bf16(0.f)), k(stride * 128, bf16(0.f));
+            std::vector<float> ref(stride), scores(rows * stride);
+            std::vector<int32_t> ids(rows * (top + 4));
+            GraphControl ctrl[rows]{};
+            for (int r = 0; r < rows; ++r) {
+                ctrl[r].seq_len = (65535 + r) * 4 + r;
+                ctrl[r].step = ctrl[r].seq_len - 1;
+                q[r * 512] = bf16(0x1p-3f);
+                q[r * 512 + 1] = bf16(0x1p-11f);
+                q[r * 512 + 2] = bf16(0x1p-19f);
+            }
+            // Exact dyadic dot = x * 2^-19. Scores 0x3f8ffff1..0x3f8fffff
+            // must be distinguished from the next bin (0x3f900000).
+            for (int b = 0; b < stride; ++b) {
+                const int x = b >= 65535 ? 6673099 : (b % 64 >= 61 ? 6673086 + (b % 13) : 0);
+                k[b * 128] = bf16(float(x >> 16));
+                k[b * 128 + 1] = bf16(float((x >> 8) & 255));
+                k[b * 128 + 2] = bf16(float(x & 255));
+                ref[b] = (float(x) * 0x1p-19f) * 0.08838834764831845f;
+            }
+            auto* dq = static_cast<bf16*>(arena.allocate(q.size() * 2));
+            auto* dk = static_cast<bf16*>(arena.allocate(k.size() * 2));
+            auto* ds = static_cast<float*>(arena.allocate(scores.size() * 4));
+            auto* di = static_cast<int32_t*>(arena.allocate(ids.size() * 4));
+            auto* dc = static_cast<GraphControl*>(arena.allocate(sizeof(ctrl)));
+            ctx.copy_sync(dq, q.data(), q.size() * 2);
+            ctx.copy_sync(dk, k.data(), k.size() * 2);
+            ctx.copy_sync(dc, ctrl, sizeof(ctrl));
+            run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+                return detail::append_qsa_score_and_select_blocks_ctrl_l0(
+                    ctx, cl, dq, dk, ds, di, dc, rows, stride, top);
+            });
+            ctx.copy_sync(scores.data(), ds, scores.size() * 4);
+            ctx.copy_sync(ids.data(), di, ids.size() * 4);
+            for (int r = 0; r < rows; ++r) {
+                const int n = ctrl[r].seq_len / 4;
+                check_true(std::memcmp(ref.data(), scores.data() + r * stride, n * 4) == 0, "QSA exact scores");
+                std::vector<int> ord(n);
+                std::iota(ord.begin(), ord.end(), 0);
+                std::partial_sort(ord.begin(), ord.begin() + top, ord.end(), [&](int a, int b) {
+                    return ref[a] != ref[b] ? ref[a] > ref[b] : a < b;
+                });
+                ord.resize(top);
+                std::sort(ord.begin(), ord.end());
+                for (int j = 0; j < r; ++j) ord.push_back(n * 4 + j);
+                check_true(std::equal(ord.begin(), ord.end(), ids.begin() + r * (top + 4)),
+                           "QSA selected IDs, tie break, order or tail");
+            }
+        }
+
         // 4d. append_qsa_kv_stream_resolve_ctrl_l0 (INT8 + BF16 miss copy & hit resolve)
         {
             auto run_stream_resolve = [&](bool is_i8) {
